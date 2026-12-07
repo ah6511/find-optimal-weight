@@ -46,7 +46,9 @@ uv run find-optimal-weight
 
 ### Interactive Notebook
 
-Open `notebooks/find_optimal_weight.ipynb` in VS Code or Jupyter (using the `.venv` Python kernel — `ipykernel` is included in the `dev` dependency group) to run the optimization, inspect weights and percentiles, render the fitted normal curve inline, and interactively evaluate individual students.
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ah6511/find-optimal-weight/blob/main/notebooks/find_optimal_weight.ipynb)
+
+Open `notebooks/find_optimal_weight.ipynb` in Google Colab, VS Code, or Jupyter (using the `.venv` Python kernel — `ipykernel` is included in the `dev` dependency group) to run the optimization, inspect weights and percentiles, render the fitted normal curve inline, and interactively evaluate individual students. When opened in Google Colab, Cell 1 automatically clones the repository so all code and data load with **Runtime → Run all**.
 
 ### Evaluate a Student & Highlight on the Chart
 
