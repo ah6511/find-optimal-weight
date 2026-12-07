@@ -1,0 +1,483 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.optimize import differential_evolution, minimize
+from scipy.special import ndtr
+from scipy.stats import kstest, kurtosis, norm, skew
+from sklearn.preprocessing import StandardScaler
+
+_ZERO_TOL = 1e-12
+
+
+@dataclass(frozen=True)
+class StudentEvaluation:
+    """Evaluation of a single student's scores against the fitted distribution."""
+
+    student_scores: dict[str, float]
+    optimized_score: float
+    z_score: float
+    empirical_percentile: float
+    normal_percentile: float
+
+
+@dataclass(frozen=True)
+class OptimizationResult:
+    """Results of optimizing feature weights for normality."""
+
+    features: list[str]
+    standardized_weights: np.ndarray
+    raw_weights: np.ndarray
+    scaler: StandardScaler
+    initial_ks_statistic: float
+    optimal_ks_statistic: float
+    skewness: float
+    excess_kurtosis: float
+    n_rows_input: int
+    n_rows_used: int
+    success: bool
+    message: str
+    df_with_scores: pd.DataFrame
+    optimized_scores: np.ndarray
+
+    def score_student(
+        self,
+        student_scores: Mapping[str, float] | Sequence[float],
+    ) -> StudentEvaluation:
+        """Compute ``optimized_score`` and distribution standing for a single student."""
+        return evaluate_student(self, student_scores)
+
+
+def clean_numeric_series(series: pd.Series) -> pd.Series:
+    """Sanitize a column and coerce values to float64, turning invalid entries into NaN."""
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+        return pd.to_numeric(series, errors="coerce").astype(float)
+
+    cleaned = (
+        series.astype("string")
+        .str.replace(r"\\[trn]", "", regex=True)
+        .str.strip()
+    )
+    return pd.to_numeric(cleaned, errors="coerce").astype(float)
+
+
+def map_to_constrained_simplex(
+    raw_params: np.ndarray,
+    min_weight: float = 0.0,
+    power: float = 2.0,
+) -> np.ndarray:
+    """Map non-negative parameters onto {w : w_i >= min_weight, sum(w) == 1}.
+
+    Raising raw parameters to ``power > 1`` increases sampling density near
+    simplex faces and edges during global search while still allowing exact
+    boundary values (``w_i == min_weight`` when ``raw_params[i] == 0``).
+    """
+    params = np.asarray(raw_params, dtype=float)
+    n_features = params.size
+    if n_features == 0:
+        raise ValueError("raw_params must not be empty.")
+    if min_weight < 0.0 or min_weight > (1.0 / n_features) + _ZERO_TOL:
+        raise ValueError(
+            f"min_weight must be in [0, {1.0 / n_features:.6f}] for {n_features} features; "
+            f"got {min_weight}."
+        )
+
+    clamped_min = min(min_weight, 1.0 / n_features)
+    remaining = max(0.0, 1.0 - n_features * clamped_min)
+    if remaining <= _ZERO_TOL:
+        return np.full(n_features, 1.0 / n_features, dtype=float)
+
+    powered = np.maximum(params, 0.0) ** power
+    total = float(np.sum(powered))
+    if total <= _ZERO_TOL:
+        proportions = np.full(n_features, 1.0 / n_features, dtype=float)
+    else:
+        proportions = powered / total
+
+    weights = clamped_min + remaining * proportions
+    # Enforce exact unit sum without violating min_weight.
+    return weights / float(np.sum(weights))
+
+
+def ks_normal_statistic(
+    values: np.ndarray,
+    ecdf_hi: np.ndarray | None = None,
+    ecdf_lo: np.ndarray | None = None,
+) -> float:
+    """Compute the one-sample KS statistic against N(mean(values), std(values)^2).
+
+    Bit-for-bit equivalent to ``kstest(values, norm.cdf, args=(mean, std)).statistic``
+    while avoiding per-call decorator overhead inside optimization loops.
+    Returns 1.0 for empty or zero-variance inputs.
+    """
+    arr = np.asarray(values, dtype=float)
+    n = arr.size
+    if n == 0:
+        return 1.0
+
+    std = float(np.std(arr))
+    if not np.isfinite(std) or std <= _ZERO_TOL:
+        return 1.0
+
+    mean = float(np.mean(arr))
+    z = np.sort((arr - mean) / std)
+    cdf = ndtr(z)
+
+    if ecdf_hi is None or ecdf_lo is None:
+        ecdf_hi = np.arange(1, n + 1, dtype=float) / n
+        ecdf_lo = np.arange(0, n, dtype=float) / n
+
+    return float(max(np.max(ecdf_hi - cdf), np.max(cdf - ecdf_lo)))
+
+
+def evaluate_student(
+    result: OptimizationResult,
+    student_scores: Mapping[str, float] | Sequence[float],
+) -> StudentEvaluation:
+    """Score a single student using the fitted scaler and optimal weights.
+
+    Accepts either a mapping keyed by feature name (e.g. ``{"math_score": 85, ...}``)
+    or a sequence of numeric scores ordered to match ``result.features``.
+    """
+    features = result.features
+    if isinstance(student_scores, Mapping):
+        missing = [col for col in features if col not in student_scores]
+        if missing:
+            raise ValueError(f"Missing required student score(s): {missing}")
+        unexpected = [col for col in student_scores if col not in features]
+        if unexpected:
+            raise ValueError(
+                f"Unexpected student score column(s): {unexpected}. "
+                f"Expected features: {features}"
+            )
+        ordered_dict = {col: float(student_scores[col]) for col in features}
+    elif isinstance(student_scores, Sequence) and not isinstance(student_scores, (str, bytes)):
+        if len(student_scores) != len(features):
+            raise ValueError(
+                f"Expected {len(features)} student scores matching {features}; "
+                f"got {len(student_scores)}."
+            )
+        ordered_dict = {
+            col: float(val) for col, val in zip(features, student_scores, strict=True)
+        }
+    else:
+        raise TypeError(
+            "student_scores must be a mapping of feature names to scores "
+            "or a sequence of numeric scores."
+        )
+
+    invalid = [col for col, val in ordered_dict.items() if not np.isfinite(val)]
+    if invalid:
+        raise ValueError(f"Student score(s) must be finite numbers; got invalid values for {invalid}")
+
+    student_df = pd.DataFrame([ordered_dict], columns=features)
+    scaled_student = result.scaler.transform(student_df)[0]
+    optimized_score = float(np.dot(scaled_student, result.standardized_weights))
+
+    population = result.optimized_scores
+    mu = float(np.mean(population))
+    sigma = float(np.std(population))
+    if sigma > _ZERO_TOL:
+        z_score = (optimized_score - mu) / sigma
+        normal_percentile = float(norm.cdf(optimized_score, loc=mu, scale=sigma) * 100.0)
+    else:
+        z_score = 0.0
+        normal_percentile = 50.0
+
+    empirical_percentile = float(np.mean(population <= optimized_score) * 100.0)
+
+    return StudentEvaluation(
+        student_scores=ordered_dict,
+        optimized_score=optimized_score,
+        z_score=z_score,
+        empirical_percentile=empirical_percentile,
+        normal_percentile=normal_percentile,
+    )
+
+
+class OptimalWeightFinder:
+    """Find feature weights whose weighted sum best approximates a normal distribution."""
+
+    def __init__(
+        self,
+        drop_columns: Sequence[str] = ("test_preparation_course",),
+        min_weight: float = 0.05,
+        seed: int = 42,
+        de_popsize: int = 15,
+        de_tol: float = 1e-5,
+    ) -> None:
+        if min_weight < 0.0:
+            raise ValueError(f"min_weight must be non-negative; got {min_weight}.")
+        self.drop_columns = tuple(drop_columns)
+        self.min_weight = float(min_weight)
+        self.seed = seed
+        self.de_popsize = de_popsize
+        self.de_tol = de_tol
+
+    def preprocess(
+        self,
+        df: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, np.ndarray, StandardScaler]:
+        """Drop excluded columns, sanitize numeric columns, drop missing rows, and scale."""
+        cols_to_drop = [col for col in self.drop_columns if col in df.columns]
+        working = df.drop(columns=cols_to_drop).copy()
+
+        features = working.columns.tolist()
+        if not features:
+            raise ValueError("No feature columns remain after dropping excluded columns.")
+
+        # Clean and coerce all feature columns BEFORE dropna so malformed values
+        # coerced to NaN are dropped cleanly prior to scaling.
+        for col in features:
+            working[col] = clean_numeric_series(working[col])
+
+        cleaned = working.dropna(subset=features).copy()
+        if cleaned.empty:
+            raise ValueError("No valid rows remain after dropping missing values.")
+
+        scaler = StandardScaler()
+        scaled_data = scaler.fit_transform(cleaned[features])
+
+        zero_var_cols = [
+            col for col, var in zip(features, scaler.var_, strict=True) if var <= _ZERO_TOL
+        ]
+        if zero_var_cols:
+            raise ValueError(
+                f"Cannot optimize with constant (zero-variance) feature(s): {zero_var_cols}"
+            )
+
+        return cleaned, scaled_data, scaler
+
+    def fit(self, df: pd.DataFrame) -> OptimizationResult:
+        """Preprocess ``df`` and optimize feature weights via constrained global search."""
+        n_rows_input = len(df)
+        cleaned, scaled_data, scaler = self.preprocess(df)
+        features = cleaned.columns.tolist()
+        n_rows_used, n_features = scaled_data.shape
+
+        max_min_weight = 1.0 / n_features
+        if self.min_weight > max_min_weight + _ZERO_TOL:
+            raise ValueError(
+                f"min_weight={self.min_weight} is infeasible for {n_features} features "
+                f"(maximum allowed is {max_min_weight:.6f})."
+            )
+
+        ecdf_hi = np.arange(1, n_rows_used + 1, dtype=float) / n_rows_used
+        ecdf_lo = np.arange(0, n_rows_used, dtype=float) / n_rows_used
+
+        equal_weights = np.full(n_features, 1.0 / n_features, dtype=float)
+        initial_ks = ks_normal_statistic(scaled_data @ equal_weights, ecdf_hi, ecdf_lo)
+
+        if n_features == 1 or np.isclose(self.min_weight, max_min_weight, atol=_ZERO_TOL):
+            best_weights = equal_weights
+            success = True
+            message = "Trivial feasible set (weights uniquely determined by min_weight)."
+        else:
+            def objective(raw_params: np.ndarray) -> float:
+                weights = map_to_constrained_simplex(raw_params, self.min_weight)
+                return ks_normal_statistic(scaled_data @ weights, ecdf_hi, ecdf_lo)
+
+            de_res = differential_evolution(
+                objective,
+                bounds=[(0.0, 1.0)] * n_features,
+                seed=self.seed,
+                tol=self.de_tol,
+                popsize=self.de_popsize,
+                polish=False,
+            )
+
+            best_u = np.clip(de_res.x, 0.0, None)
+            best_ks = float(de_res.fun)
+
+            # Local derivative-free polish on the non-smooth KS objective.
+            nm_res = minimize(
+                lambda u: objective(np.clip(u, 0.0, None)),
+                best_u,
+                method="Nelder-Mead",
+                options={"xatol": 1e-5, "fatol": 1e-6},
+            )
+            if float(nm_res.fun) < best_ks:
+                best_u = np.clip(nm_res.x, 0.0, None)
+                best_ks = float(nm_res.fun)
+
+            candidate_weights = map_to_constrained_simplex(best_u, self.min_weight)
+            if best_ks <= initial_ks:
+                best_weights = candidate_weights
+            else:
+                best_weights = equal_weights
+
+            success = bool(de_res.success)
+            message = str(de_res.message)
+
+        optimized_scores = scaled_data @ best_weights
+        mean_score = float(np.mean(optimized_scores))
+        std_score = float(np.std(optimized_scores))
+        # Cross-verify final KS statistic using SciPy's kstest with norm.cdf
+        # (avoiding the string 'norm' which maps to standard-normal ndtr in SciPy 1.18).
+        ks_res = kstest(optimized_scores, norm.cdf, args=(mean_score, std_score))
+        optimal_ks = float(ks_res.statistic)
+
+        # Equivalent positive weights for the unscaled (raw) feature columns:
+        # sum_i w_i * (X_i - mu_i) / sigma_i is a positive affine transform of
+        # sum_i (w_i / sigma_i) * X_i, so it yields the exact same KS statistic.
+        unnormalized_raw = best_weights / scaler.scale_
+        raw_weights = unnormalized_raw / float(np.sum(unnormalized_raw))
+
+        df_with_scores = cleaned.copy()
+        df_with_scores["optimized_scores"] = optimized_scores
+
+        return OptimizationResult(
+            features=features,
+            standardized_weights=best_weights,
+            raw_weights=raw_weights,
+            scaler=scaler,
+            initial_ks_statistic=initial_ks,
+            optimal_ks_statistic=optimal_ks,
+            skewness=float(skew(optimized_scores)),
+            excess_kurtosis=float(kurtosis(optimized_scores)),
+            n_rows_input=n_rows_input,
+            n_rows_used=n_rows_used,
+            success=success,
+            message=message,
+            df_with_scores=df_with_scores,
+            optimized_scores=optimized_scores,
+        )
+
+    def fit_csv(self, input_csv: str | Path) -> OptimizationResult:
+        """Load a CSV file and optimize feature weights."""
+        df = pd.read_csv(Path(input_csv))
+        return self.fit(df)
+
+    @staticmethod
+    def score_student(
+        result: OptimizationResult,
+        student_scores: Mapping[str, float] | Sequence[float],
+    ) -> StudentEvaluation:
+        """Compute ``optimized_score`` and distribution standing for a single student."""
+        return evaluate_student(result, student_scores)
+
+    @staticmethod
+    def save_csv(result: OptimizationResult, output_csv: str | Path) -> Path:
+        """Save the cleaned dataset with ``optimized_scores`` to CSV."""
+        out_path = Path(output_csv)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        result.df_with_scores.to_csv(out_path, index=False)
+        return out_path
+
+    @staticmethod
+    def plot_distribution(
+        result: OptimizationResult,
+        output_chart: str | Path,
+        student: StudentEvaluation | None = None,
+    ) -> Path:
+        """Plot the empirical histogram, fitted normal PDF, and optional student marker."""
+        out_path = Path(output_chart)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        scores = result.optimized_scores
+        mu = float(np.mean(scores))
+        if abs(mu) < _ZERO_TOL:
+            mu = 0.0
+        sigma = float(np.std(scores))
+
+        fig, ax = plt.subplots(figsize=(8, 5))
+        try:
+            ax.hist(
+                scores,
+                bins=30,
+                density=True,
+                alpha=0.6,
+                color="g",
+                label="Optimized scores",
+            )
+            xmin, xmax = ax.get_xlim()
+            if student is not None:
+                pad = max(0.3 * sigma, 0.25)
+                xmin = min(xmin, student.optimized_score - pad)
+                xmax = max(xmax, student.optimized_score + pad)
+                ax.set_xlim(xmin, xmax)
+
+            x = np.linspace(xmin, xmax, 200)
+            ax.plot(x, norm.pdf(x, mu, sigma), "k", linewidth=2, label="Normal PDF fit")
+
+            legend_loc = "best"
+            if student is not None:
+                s_score = student.optimized_score
+                s_pdf = float(norm.pdf(s_score, mu, sigma))
+                ax.axvline(
+                    s_score,
+                    color="#d62728",
+                    linestyle="--",
+                    linewidth=2.2,
+                    label=f"Student (score={s_score:.2f}, {student.empirical_percentile:.1f}th pct)",
+                )
+                ax.scatter([s_score], [s_pdf], color="#d62728", s=60, zorder=5)
+
+                _, ymax = ax.get_ylim()
+                ax.set_ylim(0.0, ymax * 1.12)
+                _, ymax = ax.get_ylim()
+
+                # Keep callout on the student's side (short arrow, never crossing the peak)
+                # and place the legend in the opposite upper corner.
+                if s_score >= mu:
+                    text_x = xmax - 0.03 * (xmax - xmin)
+                    ha = "right"
+                    legend_loc = "upper left"
+                    rad = -0.15
+                else:
+                    text_x = xmin + 0.03 * (xmax - xmin)
+                    ha = "left"
+                    legend_loc = "upper right"
+                    rad = 0.15
+
+                annotation_text = (
+                    f"Student\n"
+                    f"optimized_score = {s_score:.3f}\n"
+                    f"z = {student.z_score:+.2f}σ\n"
+                    f"percentile = {student.empirical_percentile:.1f}%"
+                )
+                ax.annotate(
+                    annotation_text,
+                    xy=(s_score, s_pdf),
+                    xytext=(text_x, ymax * 0.94),
+                    ha=ha,
+                    va="top",
+                    multialignment="left",
+                    fontsize=9,
+                    zorder=6,
+                    bbox={
+                        "boxstyle": "round,pad=0.4",
+                        "facecolor": "#fff5f5",
+                        "edgecolor": "#d62728",
+                        "alpha": 0.98,
+                    },
+                    arrowprops={
+                        "arrowstyle": "->",
+                        "color": "#d62728",
+                        "linewidth": 1.5,
+                        "connectionstyle": f"arc3,rad={rad}",
+                    },
+                )
+
+            ax.set_xlabel("Optimized Score (standardized weighted sum)")
+            ax.set_ylabel("Density")
+            ax.set_title(
+                f"Normal Fit: mu = {mu:.2f}, std = {sigma:.2f}, "
+                f"KS = {result.optimal_ks_statistic:.4f}"
+            )
+            ax.legend(loc=legend_loc)
+            fig.tight_layout()
+            fig.savefig(out_path, dpi=150)
+        finally:
+            plt.close(fig)
+
+        return out_path
+
+
+# Backwards-compatible alias for the original class name.
+FindOptimalWeightsForStdDevChart = OptimalWeightFinder
