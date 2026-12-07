@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -10,16 +12,18 @@ import pandas as pd
 from scipy.optimize import differential_evolution, minimize
 from scipy.special import ndtr
 from scipy.stats import kstest, kurtosis, norm, skew
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 _ZERO_TOL = 1e-12
+_ESCAPED_WS_RE = re.compile(r"\\[trn]")
+_INT_LIKE_FLOAT_RE = re.compile(r"^[-+]?\d+\.0+$")
 
 
 @dataclass(frozen=True)
 class StudentEvaluation:
     """Evaluation of a single student's scores against the fitted distribution."""
 
-    student_scores: dict[str, float]
+    student_scores: dict[str, float | str]
     optimized_score: float
     z_score: float
     empirical_percentile: float
@@ -31,9 +35,13 @@ class OptimizationResult:
     """Results of optimizing feature weights for normality."""
 
     features: list[str]
+    input_features: list[str]
+    numeric_features: list[str]
+    categorical_features: list[str]
     standardized_weights: np.ndarray
     raw_weights: np.ndarray
     scaler: StandardScaler
+    categorical_encoder: OneHotEncoder | None
     initial_ks_statistic: float
     optimal_ks_statistic: float
     skewness: float
@@ -47,14 +55,14 @@ class OptimizationResult:
 
     def score_student(
         self,
-        student_scores: Mapping[str, float] | Sequence[float],
+        student_scores: Mapping[str, Any] | Sequence[Any],
     ) -> StudentEvaluation:
         """Compute ``optimized_score`` and distribution standing for a single student."""
         return evaluate_student(self, student_scores)
 
 
 def clean_numeric_series(series: pd.Series) -> pd.Series:
-    """Sanitize a column and coerce values to float64, turning invalid entries into NaN."""
+    """Sanitize a numeric column and coerce values to float64, turning invalid entries into NaN."""
     if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
         return pd.to_numeric(series, errors="coerce").astype(float)
 
@@ -64,6 +72,78 @@ def clean_numeric_series(series: pd.Series) -> pd.Series:
         .str.strip()
     )
     return pd.to_numeric(cleaned, errors="coerce").astype(float)
+
+
+def normalize_categorical_value(value: Any) -> str | None:
+    """Normalize a single categorical value to a canonical string, or None if missing."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return str(bool(value))
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            return None
+        if float(value).is_integer():
+            return str(int(value))
+        return str(float(value))
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+
+    text = _ESCAPED_WS_RE.sub("", str(value)).strip()
+    if not text:
+        return None
+    if _INT_LIKE_FLOAT_RE.match(text):
+        return str(int(float(text)))
+    return text
+
+
+def clean_categorical_series(series: pd.Series) -> pd.Series:
+    """Sanitize a categorical column into canonical strings, preserving missing values as NA."""
+    normalized = [normalize_categorical_value(val) for val in series]
+    return pd.Series(normalized, index=series.index, dtype="string")
+
+
+def _encode_features(
+    cleaned_df: pd.DataFrame,
+    input_features: Sequence[str],
+    categorical_features: Sequence[str],
+    encoder: OneHotEncoder | None,
+) -> pd.DataFrame:
+    """Build the numeric/one-hot-encoded feature matrix preserving original column order."""
+    if not categorical_features or encoder is None:
+        return cleaned_df[list(input_features)].astype(float)
+
+    cat_list = list(categorical_features)
+    encoded_values = encoder.transform(cleaned_df[cat_list].astype(str))
+    encoded_names = list(encoder.get_feature_names_out(cat_list))
+
+    # Map each categorical column to its slice of one-hot-encoded columns.
+    cat_blocks: dict[str, pd.DataFrame] = {}
+    offset = 0
+    for col, categories in zip(cat_list, encoder.categories_, strict=True):
+        width = len(categories) - 1  # drop="first"
+        block_names = encoded_names[offset : offset + width]
+        cat_blocks[col] = pd.DataFrame(
+            encoded_values[:, offset : offset + width],
+            columns=block_names,
+            index=cleaned_df.index,
+            dtype=float,
+        )
+        offset += width
+
+    ordered_parts: list[pd.DataFrame] = []
+    for col in input_features:
+        if col in cat_blocks:
+            ordered_parts.append(cat_blocks[col])
+        else:
+            ordered_parts.append(cleaned_df[[col]].astype(float))
+
+    return pd.concat(ordered_parts, axis=1)
 
 
 def map_to_constrained_simplex(
@@ -137,46 +217,86 @@ def ks_normal_statistic(
 
 def evaluate_student(
     result: OptimizationResult,
-    student_scores: Mapping[str, float] | Sequence[float],
+    student_scores: Mapping[str, Any] | Sequence[Any],
 ) -> StudentEvaluation:
-    """Score a single student using the fitted scaler and optimal weights.
+    """Score a single student using the fitted encoder, scaler, and optimal weights.
 
-    Accepts either a mapping keyed by feature name (e.g. ``{"math_score": 85, ...}``)
-    or a sequence of numeric scores ordered to match ``result.features``.
+    Accepts either a mapping keyed by input feature name (e.g.
+    ``{"test_preparation_course": 1, "math_score": 85, ...}``) or a sequence of
+    values ordered to match ``result.input_features``.
     """
-    features = result.features
+    input_features = result.input_features
+    cat_set = set(result.categorical_features)
+
     if isinstance(student_scores, Mapping):
-        missing = [col for col in features if col not in student_scores]
+        missing = [col for col in input_features if col not in student_scores]
         if missing:
-            raise ValueError(f"Missing required student score(s): {missing}")
-        unexpected = [col for col in student_scores if col not in features]
+            raise ValueError(f"Missing required student feature(s): {missing}")
+        unexpected = [col for col in student_scores if col not in input_features]
         if unexpected:
             raise ValueError(
-                f"Unexpected student score column(s): {unexpected}. "
-                f"Expected features: {features}"
+                f"Unexpected student feature column(s): {unexpected}. "
+                f"Expected features: {input_features}"
             )
-        ordered_dict = {col: float(student_scores[col]) for col in features}
+        raw_values = {col: student_scores[col] for col in input_features}
     elif isinstance(student_scores, Sequence) and not isinstance(student_scores, (str, bytes)):
-        if len(student_scores) != len(features):
+        if len(student_scores) != len(input_features):
             raise ValueError(
-                f"Expected {len(features)} student scores matching {features}; "
+                f"Expected {len(input_features)} student values matching {input_features}; "
                 f"got {len(student_scores)}."
             )
-        ordered_dict = {
-            col: float(val) for col, val in zip(features, student_scores, strict=True)
+        raw_values = {
+            col: val for col, val in zip(input_features, student_scores, strict=True)
         }
     else:
         raise TypeError(
-            "student_scores must be a mapping of feature names to scores "
-            "or a sequence of numeric scores."
+            "student_scores must be a mapping of feature names to values "
+            "or a sequence of feature values."
         )
 
-    invalid = [col for col, val in ordered_dict.items() if not np.isfinite(val)]
-    if invalid:
-        raise ValueError(f"Student score(s) must be finite numbers; got invalid values for {invalid}")
+    cleaned_row: dict[str, float | str] = {}
+    for col in input_features:
+        val = raw_values[col]
+        if col in cat_set:
+            norm_cat = normalize_categorical_value(val)
+            if norm_cat is None:
+                raise ValueError(
+                    f"Missing or invalid categorical value for {col!r}: {val!r}"
+                )
+            cleaned_row[col] = norm_cat
+        else:
+            try:
+                num_val = float(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid numeric value for {col!r}: {val!r}"
+                ) from exc
+            if not np.isfinite(num_val):
+                raise ValueError(
+                    f"Student score(s) must be finite numbers; got invalid value for {col!r}"
+                )
+            cleaned_row[col] = num_val
 
-    student_df = pd.DataFrame([ordered_dict], columns=features)
-    scaled_student = result.scaler.transform(student_df)[0]
+    if result.categorical_features and result.categorical_encoder is not None:
+        for col, allowed in zip(
+            result.categorical_features,
+            result.categorical_encoder.categories_,
+            strict=True,
+        ):
+            if cleaned_row[col] not in set(allowed):
+                raise ValueError(
+                    f"Unknown category {cleaned_row[col]!r} for {col!r}. "
+                    f"Expected one of: {list(allowed)}"
+                )
+
+    student_df = pd.DataFrame([cleaned_row], columns=input_features)
+    encoded_student_df = _encode_features(
+        student_df,
+        input_features=input_features,
+        categorical_features=result.categorical_features,
+        encoder=result.categorical_encoder,
+    )
+    scaled_student = result.scaler.transform(encoded_student_df)[0]
     optimized_score = float(np.dot(scaled_student, result.standardized_weights))
 
     population = result.optimized_scores
@@ -192,7 +312,7 @@ def evaluate_student(
     empirical_percentile = float(np.mean(population <= optimized_score) * 100.0)
 
     return StudentEvaluation(
-        student_scores=ordered_dict,
+        student_scores=cleaned_row,
         optimized_score=optimized_score,
         z_score=z_score,
         empirical_percentile=empirical_percentile,
@@ -206,6 +326,7 @@ class OptimalWeightFinder:
     def __init__(
         self,
         drop_columns: Sequence[str] = ("test_preparation_course",),
+        categorical_columns: Sequence[str] = (),
         min_weight: float = 0.05,
         seed: int = 42,
         de_popsize: int = 15,
@@ -213,7 +334,10 @@ class OptimalWeightFinder:
     ) -> None:
         if min_weight < 0.0:
             raise ValueError(f"min_weight must be non-negative; got {min_weight}.")
-        self.drop_columns = tuple(drop_columns)
+        self.categorical_columns = tuple(dict.fromkeys(categorical_columns))
+        cat_set = set(self.categorical_columns)
+        # Explicitly requested categorical columns take precedence over default drop_columns.
+        self.drop_columns = tuple(col for col in drop_columns if col not in cat_set)
         self.min_weight = float(min_weight)
         self.seed = seed
         self.de_popsize = de_popsize
@@ -222,42 +346,81 @@ class OptimalWeightFinder:
     def preprocess(
         self,
         df: pd.DataFrame,
-    ) -> tuple[pd.DataFrame, np.ndarray, StandardScaler]:
-        """Drop excluded columns, sanitize numeric columns, drop missing rows, and scale."""
+    ) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray, StandardScaler, OneHotEncoder | None]:
+        """Drop excluded columns, sanitize numeric/categorical columns, drop NAs, encode & scale."""
+        missing_cats = [col for col in self.categorical_columns if col not in df.columns]
+        if missing_cats:
+            raise ValueError(
+                f"Categorical column(s) not found in input data: {missing_cats}"
+            )
+
         cols_to_drop = [col for col in self.drop_columns if col in df.columns]
         working = df.drop(columns=cols_to_drop).copy()
 
-        features = working.columns.tolist()
-        if not features:
+        input_features = working.columns.tolist()
+        if not input_features:
             raise ValueError("No feature columns remain after dropping excluded columns.")
 
-        # Clean and coerce all feature columns BEFORE dropna so malformed values
-        # coerced to NaN are dropped cleanly prior to scaling.
-        for col in features:
-            working[col] = clean_numeric_series(working[col])
+        cat_set = set(self.categorical_columns)
+        categorical_features = [col for col in input_features if col in cat_set]
 
-        cleaned = working.dropna(subset=features).copy()
+        # Clean and coerce all feature columns BEFORE dropna so malformed values
+        # coerced to NA/NaN are dropped cleanly prior to encoding and scaling.
+        for col in input_features:
+            if col in cat_set:
+                working[col] = clean_categorical_series(working[col])
+            else:
+                working[col] = clean_numeric_series(working[col])
+
+        cleaned = working.dropna(subset=input_features).copy()
         if cleaned.empty:
             raise ValueError("No valid rows remain after dropping missing values.")
 
-        scaler = StandardScaler()
-        scaled_data = scaler.fit_transform(cleaned[features])
+        encoder: OneHotEncoder | None = None
+        if categorical_features:
+            low_card_cols = [
+                col for col in categorical_features if cleaned[col].nunique() < 2
+            ]
+            if low_card_cols:
+                raise ValueError(
+                    "Categorical feature(s) must have at least 2 unique values after "
+                    f"dropping missing rows: {low_card_cols}"
+                )
+            encoder = OneHotEncoder(drop="first", sparse_output=False, dtype=float)
+            encoder.fit(cleaned[categorical_features].astype(str))
 
+        encoded_df = _encode_features(
+            cleaned,
+            input_features=input_features,
+            categorical_features=categorical_features,
+            encoder=encoder,
+        )
+
+        scaler = StandardScaler()
+        scaled_data = scaler.fit_transform(encoded_df)
+
+        encoded_features = encoded_df.columns.tolist()
         zero_var_cols = [
-            col for col, var in zip(features, scaler.var_, strict=True) if var <= _ZERO_TOL
+            col
+            for col, var in zip(encoded_features, scaler.var_, strict=True)
+            if var <= _ZERO_TOL
         ]
         if zero_var_cols:
             raise ValueError(
                 f"Cannot optimize with constant (zero-variance) feature(s): {zero_var_cols}"
             )
 
-        return cleaned, scaled_data, scaler
+        return cleaned, encoded_df, scaled_data, scaler, encoder
 
     def fit(self, df: pd.DataFrame) -> OptimizationResult:
         """Preprocess ``df`` and optimize feature weights via constrained global search."""
         n_rows_input = len(df)
-        cleaned, scaled_data, scaler = self.preprocess(df)
-        features = cleaned.columns.tolist()
+        cleaned, encoded_df, scaled_data, scaler, encoder = self.preprocess(df)
+        input_features = cleaned.columns.tolist()
+        cat_set = set(self.categorical_columns)
+        categorical_features = [col for col in input_features if col in cat_set]
+        numeric_features = [col for col in input_features if col not in cat_set]
+        features = encoded_df.columns.tolist()
         n_rows_used, n_features = scaled_data.shape
 
         max_min_weight = 1.0 / n_features
@@ -322,20 +485,31 @@ class OptimalWeightFinder:
         ks_res = kstest(optimized_scores, norm.cdf, args=(mean_score, std_score))
         optimal_ks = float(ks_res.statistic)
 
-        # Equivalent positive weights for the unscaled (raw) feature columns:
+        # Equivalent positive weights for the unscaled (encoded) feature columns:
         # sum_i w_i * (X_i - mu_i) / sigma_i is a positive affine transform of
         # sum_i (w_i / sigma_i) * X_i, so it yields the exact same KS statistic.
         unnormalized_raw = best_weights / scaler.scale_
         raw_weights = unnormalized_raw / float(np.sum(unnormalized_raw))
 
+        percentiles = (
+            np.searchsorted(np.sort(optimized_scores), optimized_scores, side="right")
+            / n_rows_used
+            * 100.0
+        )
+
         df_with_scores = cleaned.copy()
         df_with_scores["optimized_scores"] = optimized_scores
+        df_with_scores["percentile"] = percentiles
 
         return OptimizationResult(
             features=features,
+            input_features=input_features,
+            numeric_features=numeric_features,
+            categorical_features=categorical_features,
             standardized_weights=best_weights,
             raw_weights=raw_weights,
             scaler=scaler,
+            categorical_encoder=encoder,
             initial_ks_statistic=initial_ks,
             optimal_ks_statistic=optimal_ks,
             skewness=float(skew(optimized_scores)),
@@ -356,14 +530,14 @@ class OptimalWeightFinder:
     @staticmethod
     def score_student(
         result: OptimizationResult,
-        student_scores: Mapping[str, float] | Sequence[float],
+        student_scores: Mapping[str, Any] | Sequence[Any],
     ) -> StudentEvaluation:
         """Compute ``optimized_score`` and distribution standing for a single student."""
         return evaluate_student(result, student_scores)
 
     @staticmethod
     def save_csv(result: OptimizationResult, output_csv: str | Path) -> Path:
-        """Save the cleaned dataset with ``optimized_scores`` to CSV."""
+        """Save the cleaned dataset with ``optimized_scores`` and ``percentile`` to CSV."""
         out_path = Path(output_csv)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         result.df_with_scores.to_csv(out_path, index=False)

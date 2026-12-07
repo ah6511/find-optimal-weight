@@ -16,13 +16,18 @@ def _default_project_root() -> Path:
     return Path.cwd()
 
 
-def parse_student_scores(tokens: Sequence[str]) -> dict[str, float] | list[float]:
-    """Parse ``--student-scores`` CLI tokens into either a feature dict or a float list.
+def parse_student_scores(
+    tokens: Sequence[str],
+    categorical_columns: Sequence[str] = (),
+) -> dict[str, float | str] | list[float | str]:
+    """Parse ``--student-scores`` CLI tokens into either a feature dict or a value list.
 
     Supported formats:
       - Named pairs: ``math_score=85 reading_score=78 writing_score=82 science_score=90``
+      - Named pairs with categorical columns:
+        ``test_preparation_course=1 math_score=85 ...`` or ``prep=completed math_score=85 ...``
       - Comma-separated named pairs: ``math_score=85,reading_score=78,...``
-      - Positional values (in feature order): ``85 78 82 90`` or ``85,78,82,90``
+      - Positional values (in input feature order): ``85 78 82 90`` or ``85,78,82,90``
     """
     items: list[str] = []
     for token in tokens:
@@ -34,13 +39,14 @@ def parse_student_scores(tokens: Sequence[str]) -> dict[str, float] | list[float
     if not items:
         raise ValueError("--student-scores requires at least one score value.")
 
+    cat_set = set(categorical_columns)
     has_equals = ["=" in item for item in items]
     if any(has_equals):
         if not all(has_equals):
             raise ValueError(
                 "Cannot mix key=value pairs and positional values in --student-scores."
             )
-        parsed: dict[str, float] = {}
+        parsed: dict[str, float | str] = {}
         for item in items:
             key, raw_val = item.split("=", 1)
             key = key.strip()
@@ -49,20 +55,30 @@ def parse_student_scores(tokens: Sequence[str]) -> dict[str, float] | list[float
                 raise ValueError(f"Empty feature name in --student-scores entry: {item!r}")
             if key in parsed:
                 raise ValueError(f"Duplicate feature name in --student-scores: {key!r}")
-            try:
-                parsed[key] = float(raw_val)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid numeric value for {key!r} in --student-scores: {raw_val!r}"
-                ) from exc
+            if key in cat_set:
+                if not raw_val:
+                    raise ValueError(f"Empty categorical value for {key!r} in --student-scores.")
+                parsed[key] = raw_val
+            else:
+                try:
+                    parsed[key] = float(raw_val)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid numeric value for {key!r} in --student-scores: {raw_val!r}"
+                    ) from exc
         return parsed
 
-    values: list[float] = []
+    values: list[float | str] = []
     for item in items:
         try:
             values.append(float(item))
         except ValueError as exc:
-            raise ValueError(f"Invalid numeric value in --student-scores: {item!r}") from exc
+            if cat_set:
+                values.append(item)
+            else:
+                raise ValueError(
+                    f"Invalid numeric value in --student-scores: {item!r}"
+                ) from exc
     return values
 
 
@@ -72,8 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="find-optimal-weight",
         description=(
             "Find non-negative feature weights (summing to 1, each >= min-weight) "
-            "whose weighted sum best approximates a normal distribution, and optionally "
-            "evaluate where a specific student stands."
+            "whose weighted sum best approximates a normal distribution, optionally "
+            "encoding categorical features and evaluating where a specific student stands."
         ),
     )
     parser.add_argument(
@@ -86,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-csv",
         type=Path,
         default=root / "output" / "student_scores_with_optimized_data.csv",
-        help="Path to save the cleaned dataset with optimized_scores.",
+        help="Path to save the cleaned dataset with optimized_scores and percentile.",
     )
     parser.add_argument(
         "--output-chart",
@@ -99,6 +115,16 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         default=["test_preparation_course"],
         help="Column name(s) to drop before optimization (pass empty to drop none).",
+    )
+    parser.add_argument(
+        "--categorical-columns",
+        nargs="*",
+        default=[],
+        help=(
+            "Optional categorical column name(s) to one-hot encode and include in "
+            "optimization (takes precedence over --drop-columns; e.g. "
+            "--categorical-columns test_preparation_course)."
+        ),
     )
     parser.add_argument(
         "--min-weight",
@@ -117,10 +143,10 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         help=(
-            "Optional student scores to evaluate and highlight on the chart. "
+            "Optional student feature values to evaluate and highlight on the chart. "
             "Provide either key=value pairs (e.g. math_score=85 reading_score=78 "
-            "writing_score=82 science_score=90) or values in feature order "
-            "(e.g. 85 78 82 90 or 85,78,82,90)."
+            "writing_score=82 science_score=90, plus any included categorical columns) "
+            "or values in input feature order (e.g. 85 78 82 90 or 85,78,82,90)."
         ),
     )
     parser.add_argument(
@@ -135,19 +161,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    parsed_student_scores: dict[str, float] | list[float] | None = None
+    parsed_student_scores: dict[str, float | str] | list[float | str] | None = None
     if args.student_scores is not None:
         try:
-            parsed_student_scores = parse_student_scores(args.student_scores)
+            parsed_student_scores = parse_student_scores(
+                args.student_scores,
+                categorical_columns=args.categorical_columns,
+            )
         except ValueError as exc:
             parser.error(str(exc))
 
     finder = OptimalWeightFinder(
         drop_columns=args.drop_columns,
+        categorical_columns=args.categorical_columns,
         min_weight=args.min_weight,
         seed=args.seed,
     )
-    result = finder.fit_csv(args.input)
+    try:
+        result = finder.fit_csv(args.input)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if not result.success:
         print(f"Optimization did not converge: {result.message}", file=sys.stderr)
@@ -171,6 +204,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Rows used: {result.n_rows_used} / {result.n_rows_input} "
         f"(dropped {result.n_rows_input - result.n_rows_used} rows with missing/invalid values)"
     )
+    if result.categorical_features:
+        print(f"Encoded categorical columns: {', '.join(result.categorical_features)}")
     print(
         f"KS statistic: {result.initial_ks_statistic:.6f} (equal weights) -> "
         f"{result.optimal_ks_statistic:.6f} (optimized)"
@@ -182,17 +217,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"\nOptimal Weights (standardized features, min_weight >= {args.min_weight:.4f}):"
     )
+    name_width = max((len(f) for f in result.features), default=18)
     for feature, w_std, w_raw in zip(
         result.features, result.standardized_weights, result.raw_weights, strict=True
     ):
-        print(f"  {feature:18s}  standardized = {w_std:.6f}  |  raw-scale equiv = {w_raw:.6f}")
+        print(
+            f"  {feature:{name_width}s}  standardized = {w_std:.6f}  |  raw-scale equiv = {w_raw:.6f}"
+        )
 
     if student_eval is not None:
         formatted_inputs = ", ".join(
-            f"{col}={val:g}" for col, val in student_eval.student_scores.items()
+            f"{col}={val:g}" if isinstance(val, (int, float)) else f"{col}={val}"
+            for col, val in student_eval.student_scores.items()
         )
         print("\nStudent Evaluation:")
-        print(f"  Input scores:    {formatted_inputs}")
+        print(f"  Input features:  {formatted_inputs}")
         print(f"  optimized_score: {student_eval.optimized_score:.6f}")
         print(f"  z-score:         {student_eval.z_score:+.2f}σ")
         print(

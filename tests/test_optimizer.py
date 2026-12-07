@@ -13,11 +13,13 @@ from scipy.stats import kstest, norm
 
 from find_optimal_weight import (
     OptimalWeightFinder,
+    clean_categorical_series,
     clean_numeric_series,
     evaluate_student,
     ks_normal_statistic,
     main,
     map_to_constrained_simplex,
+    normalize_categorical_value,
     parse_student_scores,
 )
 
@@ -105,6 +107,36 @@ class TestOptimizerHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_student_scores(["=85"])
 
+        # String categorical values allowed when categorical_columns is specified.
+        self.assertEqual(
+            parse_student_scores(
+                ["prep=completed", "math_score=85"],
+                categorical_columns=["prep"],
+            ),
+            {"prep": "completed", "math_score": 85.0},
+        )
+        self.assertEqual(
+            parse_student_scores(
+                ["completed", "85"],
+                categorical_columns=["prep"],
+            ),
+            ["completed", 85.0],
+        )
+
+    def test_clean_categorical_series_normalizes_values(self) -> None:
+        raw = pd.Series([0.0, 1.0, "\\t1", " completed ", "", None, np.nan])
+        cleaned = clean_categorical_series(raw)
+
+        self.assertEqual(cleaned.iloc[0], "0")
+        self.assertEqual(cleaned.iloc[1], "1")
+        self.assertEqual(cleaned.iloc[2], "1")
+        self.assertEqual(cleaned.iloc[3], "completed")
+        self.assertTrue(pd.isna(cleaned.iloc[4]))
+        self.assertTrue(pd.isna(cleaned.iloc[5]))
+        self.assertTrue(pd.isna(cleaned.iloc[6]))
+        self.assertEqual(normalize_categorical_value("1.0"), "1")
+        self.assertEqual(normalize_categorical_value(True), "True")
+
 
 class TestOptimalWeightFinder(unittest.TestCase):
     def test_preprocess_cleans_before_dropna_without_warnings(self) -> None:
@@ -118,10 +150,12 @@ class TestOptimalWeightFinder(unittest.TestCase):
         finder = OptimalWeightFinder(drop_columns=("test_preparation_course",), min_weight=0.1)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            cleaned, scaled, _scaler = finder.preprocess(df)
+            cleaned, encoded_df, scaled, _scaler, encoder = finder.preprocess(df)
 
         self.assertEqual(len(caught), 0, f"Unexpected warnings: {[str(w.message) for w in caught]}")
+        self.assertIsNone(encoder)
         self.assertEqual(list(cleaned.columns), ["math_score", "reading_score"])
+        self.assertEqual(list(encoded_df.columns), ["math_score", "reading_score"])
         # Rows 1 (NaN reading) and 2 ("not_a_number" math) dropped; rows 0, 3, 4 kept.
         self.assertEqual(len(cleaned), 3)
         self.assertEqual(cleaned["math_score"].tolist(), [41.0, 70.0, 85.0])
@@ -210,8 +244,10 @@ class TestOptimalWeightFinder(unittest.TestCase):
             self.assertTrue(out_png.exists())
 
             saved = pd.read_csv(out_csv)
-            self.assertEqual(list(saved.columns), ["f1", "f2", "optimized_scores"])
+            self.assertEqual(list(saved.columns), ["f1", "f2", "optimized_scores", "percentile"])
             self.assertEqual(len(saved), 200)
+            self.assertTrue((saved["percentile"] > 0.0).all() and (saved["percentile"] <= 100.0).all())
+            self.assertAlmostEqual(float(saved["percentile"].max()), 100.0, places=12)
 
             # Verify --no-plot skips chart creation.
             out_png_2 = tmp_path / "charts" / "skipped.png"
@@ -251,8 +287,10 @@ class TestOptimalWeightFinder(unittest.TestCase):
 
         self.assertEqual(len(caught), 0, f"Unexpected warnings: {[str(w.message) for w in caught]}")
         expected_score = float(result.df_with_scores["optimized_scores"].iloc[0])
+        expected_pct = float(result.df_with_scores["percentile"].iloc[0])
         self.assertAlmostEqual(eval_dict.optimized_score, expected_score, places=12)
         self.assertAlmostEqual(eval_seq.optimized_score, expected_score, places=12)
+        self.assertAlmostEqual(eval_dict.empirical_percentile, expected_pct, places=12)
 
         # Scoring the dataset mean yields optimized_score ~ 0, z_score ~ 0, normal_percentile ~ 50%.
         mean_eval = result.score_student(df.mean().to_dict())
@@ -331,6 +369,104 @@ class TestOptimalWeightFinder(unittest.TestCase):
             self.assertIn("Percentile:", output)
             self.assertTrue(out_png.exists())
 
+    def test_categorical_features_multiclass_encoding_and_student_scoring(self) -> None:
+        rng = np.random.default_rng(23)
+        n = 300
+        df = pd.DataFrame(
+            {
+                "prep": rng.choice(["none", "completed"], size=n),
+                "tier": rng.choice(["low", "mid", "high"], size=n),
+                "math_score": rng.normal(65.0, 15.0, size=n),
+                "reading_score": rng.normal(70.0, 12.0, size=n),
+            }
+        )
+        # Inject missing categorical value to verify dropna cleans it before encoding.
+        df.loc[0, "prep"] = None
+
+        finder = OptimalWeightFinder(
+            drop_columns=(),
+            categorical_columns=("prep", "tier"),
+            min_weight=0.05,
+            seed=42,
+            de_popsize=8,
+        )
+        result = finder.fit(df)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.n_rows_used, n - 1)
+        self.assertEqual(result.input_features, ["prep", "tier", "math_score", "reading_score"])
+        self.assertEqual(result.categorical_features, ["prep", "tier"])
+        self.assertEqual(result.numeric_features, ["math_score", "reading_score"])
+        # prep -> 1 dummy, tier -> 2 dummies, plus 2 numeric = 5 encoded features.
+        self.assertEqual(len(result.features), 5)
+        self.assertAlmostEqual(float(np.sum(result.standardized_weights)), 1.0, places=12)
+        self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
+
+        # Score an existing retained row via both dict and positional sequence.
+        row1 = df.iloc[1]
+        eval_dict = result.score_student(row1.to_dict())
+        eval_seq = result.score_student(row1.tolist())
+        expected = float(result.df_with_scores["optimized_scores"].iloc[0])
+        self.assertAlmostEqual(eval_dict.optimized_score, expected, places=12)
+        self.assertAlmostEqual(eval_seq.optimized_score, expected, places=12)
+
+        # Reject unknown category values.
+        with self.assertRaises(ValueError):
+            result.score_student(
+                {"prep": "unknown", "tier": "mid", "math_score": 70, "reading_score": 75}
+            )
+
+        # Reject missing or single-value categorical columns.
+        with self.assertRaises(ValueError):
+            OptimalWeightFinder(categorical_columns=("does_not_exist",)).fit(df)
+        const_cat_df = df.copy()
+        const_cat_df["prep"] = "completed"
+        with self.assertRaises(ValueError):
+            OptimalWeightFinder(categorical_columns=("prep",)).fit(const_cat_df)
+
+    def test_cli_with_categorical_column_and_student_scores(self) -> None:
+        rng = np.random.default_rng(31)
+        n = 150
+        df = pd.DataFrame(
+            {
+                "test_preparation_course": rng.choice(["none", "completed"], size=n),
+                "math_score": rng.normal(60.0, 15.0, size=n),
+                "reading_score": rng.normal(70.0, 12.0, size=n),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_csv = tmp_path / "in.csv"
+            out_csv = tmp_path / "out.csv"
+            out_png = tmp_path / "chart.png"
+            df.to_csv(in_csv, index=False)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                exit_code = main(
+                    [
+                        "--input",
+                        str(in_csv),
+                        "--output-csv",
+                        str(out_csv),
+                        "--output-chart",
+                        str(out_png),
+                        "--categorical-columns",
+                        "test_preparation_course",
+                        "--student-scores",
+                        "test_preparation_course=completed",
+                        "math_score=85",
+                        "reading_score=90",
+                    ]
+                )
+
+            output = buf.getvalue()
+            self.assertEqual(exit_code, 0)
+            self.assertIn("Encoded categorical columns: test_preparation_course", output)
+            self.assertIn("test_preparation_course_", output)
+            self.assertIn("optimized_score:", output)
+            self.assertTrue(out_png.exists())
+
     @unittest.skipUnless(STUDENT_SCORES_CSV.exists(), "student_scores.csv not present")
     def test_student_scores_dataset(self) -> None:
         finder = OptimalWeightFinder(
@@ -347,6 +483,47 @@ class TestOptimalWeightFinder(unittest.TestCase):
         self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
         self.assertLess(result.optimal_ks_statistic, 0.020)
         self.assertLess(result.optimal_ks_statistic, result.initial_ks_statistic)
+
+    @unittest.skipUnless(STUDENT_SCORES_CSV.exists(), "student_scores.csv not present")
+    def test_student_scores_dataset_with_categorical_column(self) -> None:
+        # Passing categorical_columns overrides the default drop of test_preparation_course.
+        finder = OptimalWeightFinder(
+            categorical_columns=("test_preparation_course",),
+            min_weight=0.05,
+            seed=42,
+        )
+        result = finder.fit_csv(STUDENT_SCORES_CSV)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.n_rows_input, 10000)
+        self.assertEqual(result.n_rows_used, 9890)
+        self.assertEqual(result.categorical_features, ["test_preparation_course"])
+        self.assertEqual(
+            result.features,
+            [
+                "test_preparation_course_1",
+                "math_score",
+                "reading_score",
+                "writing_score",
+                "science_score",
+            ],
+        )
+        self.assertAlmostEqual(float(np.sum(result.standardized_weights)), 1.0, places=12)
+        self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
+        self.assertLess(result.optimal_ks_statistic, 0.012)
+
+        # Both int (1), float (1.0), and str ("1") work for binary categorical student input.
+        s_int = result.score_student(
+            {
+                "test_preparation_course": 1,
+                "math_score": 85,
+                "reading_score": 78,
+                "writing_score": 82,
+                "science_score": 90,
+            }
+        )
+        s_str = result.score_student(["1", 85, 78, 82, 90])
+        self.assertAlmostEqual(s_int.optimized_score, s_str.optimized_score, places=12)
 
 
 if __name__ == "__main__":
