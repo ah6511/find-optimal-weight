@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
 from scipy.optimize import differential_evolution, minimize
@@ -603,15 +605,11 @@ class OptimalWeightFinder:
         return out_path
 
     @staticmethod
-    def plot_distribution(
+    def create_distribution_figure(
         result: OptimizationResult,
-        output_chart: str | Path,
         student: StudentEvaluation | None = None,
-    ) -> Path:
-        """Plot the empirical histogram, fitted normal PDF, and optional student marker."""
-        out_path = Path(output_chart)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
+    ) -> tuple[Figure, Axes]:
+        """Build the matplotlib Figure/Axes showing histogram, normal PDF fit, and optional student."""
         scores = result.optimized_scores
         mu = float(np.mean(scores))
         if abs(mu) < _ZERO_TOL:
@@ -619,92 +617,105 @@ class OptimalWeightFinder:
         sigma = float(np.std(scores))
 
         fig, ax = plt.subplots(figsize=(8, 5))
+        ax.hist(
+            scores,
+            bins=30,
+            density=True,
+            alpha=0.6,
+            color="g",
+            label="Optimized scores",
+        )
+        xmin, xmax = ax.get_xlim()
+        if student is not None:
+            pad = max(0.3 * sigma, 0.25)
+            xmin = min(xmin, student.optimized_score - pad)
+            xmax = max(xmax, student.optimized_score + pad)
+            ax.set_xlim(xmin, xmax)
+
+        x = np.linspace(xmin, xmax, 200)
+        ax.plot(x, norm.pdf(x, mu, sigma), "k", linewidth=2, label="Normal PDF fit")
+
+        legend_loc = "best"
+        if student is not None:
+            s_score = student.optimized_score
+            s_pdf = float(norm.pdf(s_score, mu, sigma))
+            ax.axvline(
+                s_score,
+                color="#d62728",
+                linestyle="--",
+                linewidth=2.2,
+                label=f"Student (score={s_score:.2f}, {student.empirical_percentile:.1f}th pct)",
+            )
+            ax.scatter([s_score], [s_pdf], color="#d62728", s=60, zorder=5)
+
+            _, ymax = ax.get_ylim()
+            ax.set_ylim(0.0, ymax * 1.12)
+            _, ymax = ax.get_ylim()
+
+            # Keep callout on the student's side (short arrow, never crossing the peak)
+            # and place the legend in the opposite upper corner.
+            if s_score >= mu:
+                text_x = xmax - 0.03 * (xmax - xmin)
+                ha = "right"
+                legend_loc = "upper left"
+                rad = -0.15
+            else:
+                text_x = xmin + 0.03 * (xmax - xmin)
+                ha = "left"
+                legend_loc = "upper right"
+                rad = 0.15
+
+            annotation_text = (
+                f"Student\n"
+                f"optimized_score = {s_score:.3f}\n"
+                f"z = {student.z_score:+.2f}σ\n"
+                f"percentile = {student.empirical_percentile:.1f}%"
+            )
+            ax.annotate(
+                annotation_text,
+                xy=(s_score, s_pdf),
+                xytext=(text_x, ymax * 0.94),
+                ha=ha,
+                va="top",
+                multialignment="left",
+                fontsize=9,
+                zorder=6,
+                bbox={
+                    "boxstyle": "round,pad=0.4",
+                    "facecolor": "#fff5f5",
+                    "edgecolor": "#d62728",
+                    "alpha": 0.98,
+                },
+                arrowprops={
+                    "arrowstyle": "->",
+                    "color": "#d62728",
+                    "linewidth": 1.5,
+                    "connectionstyle": f"arc3,rad={rad}",
+                },
+            )
+
+        ax.set_xlabel("Optimized Score (standardized weighted sum)")
+        ax.set_ylabel("Density")
+        ax.set_title(
+            f"Normal Fit: mu = {mu:.2f}, std = {sigma:.2f}, "
+            f"KS = {result.optimal_ks_statistic:.4f}"
+        )
+        ax.legend(loc=legend_loc)
+        fig.tight_layout()
+        return fig, ax
+
+    @staticmethod
+    def plot_distribution(
+        result: OptimizationResult,
+        output_chart: str | Path,
+        student: StudentEvaluation | None = None,
+    ) -> Path:
+        """Plot the empirical histogram, fitted normal PDF, and optional student marker to disk."""
+        out_path = Path(output_chart)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        fig, _ax = OptimalWeightFinder.create_distribution_figure(result, student=student)
         try:
-            ax.hist(
-                scores,
-                bins=30,
-                density=True,
-                alpha=0.6,
-                color="g",
-                label="Optimized scores",
-            )
-            xmin, xmax = ax.get_xlim()
-            if student is not None:
-                pad = max(0.3 * sigma, 0.25)
-                xmin = min(xmin, student.optimized_score - pad)
-                xmax = max(xmax, student.optimized_score + pad)
-                ax.set_xlim(xmin, xmax)
-
-            x = np.linspace(xmin, xmax, 200)
-            ax.plot(x, norm.pdf(x, mu, sigma), "k", linewidth=2, label="Normal PDF fit")
-
-            legend_loc = "best"
-            if student is not None:
-                s_score = student.optimized_score
-                s_pdf = float(norm.pdf(s_score, mu, sigma))
-                ax.axvline(
-                    s_score,
-                    color="#d62728",
-                    linestyle="--",
-                    linewidth=2.2,
-                    label=f"Student (score={s_score:.2f}, {student.empirical_percentile:.1f}th pct)",
-                )
-                ax.scatter([s_score], [s_pdf], color="#d62728", s=60, zorder=5)
-
-                _, ymax = ax.get_ylim()
-                ax.set_ylim(0.0, ymax * 1.12)
-                _, ymax = ax.get_ylim()
-
-                # Keep callout on the student's side (short arrow, never crossing the peak)
-                # and place the legend in the opposite upper corner.
-                if s_score >= mu:
-                    text_x = xmax - 0.03 * (xmax - xmin)
-                    ha = "right"
-                    legend_loc = "upper left"
-                    rad = -0.15
-                else:
-                    text_x = xmin + 0.03 * (xmax - xmin)
-                    ha = "left"
-                    legend_loc = "upper right"
-                    rad = 0.15
-
-                annotation_text = (
-                    f"Student\n"
-                    f"optimized_score = {s_score:.3f}\n"
-                    f"z = {student.z_score:+.2f}σ\n"
-                    f"percentile = {student.empirical_percentile:.1f}%"
-                )
-                ax.annotate(
-                    annotation_text,
-                    xy=(s_score, s_pdf),
-                    xytext=(text_x, ymax * 0.94),
-                    ha=ha,
-                    va="top",
-                    multialignment="left",
-                    fontsize=9,
-                    zorder=6,
-                    bbox={
-                        "boxstyle": "round,pad=0.4",
-                        "facecolor": "#fff5f5",
-                        "edgecolor": "#d62728",
-                        "alpha": 0.98,
-                    },
-                    arrowprops={
-                        "arrowstyle": "->",
-                        "color": "#d62728",
-                        "linewidth": 1.5,
-                        "connectionstyle": f"arc3,rad={rad}",
-                    },
-                )
-
-            ax.set_xlabel("Optimized Score (standardized weighted sum)")
-            ax.set_ylabel("Density")
-            ax.set_title(
-                f"Normal Fit: mu = {mu:.2f}, std = {sigma:.2f}, "
-                f"KS = {result.optimal_ks_statistic:.4f}"
-            )
-            ax.legend(loc=legend_loc)
-            fig.tight_layout()
             fig.savefig(out_path, dpi=150)
         finally:
             plt.close(fig)
