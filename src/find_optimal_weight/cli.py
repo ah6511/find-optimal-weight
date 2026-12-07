@@ -5,7 +5,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from find_optimal_weight.optimizer import OptimalWeightFinder
+from find_optimal_weight.optimizer import DEFAULT_DROP_COLUMNS, OptimalWeightFinder
 
 
 def _default_project_root() -> Path:
@@ -19,15 +19,14 @@ def _default_project_root() -> Path:
 def parse_student_scores(
     tokens: Sequence[str],
     categorical_columns: Sequence[str] = (),
+    allow_strings: bool = False,
 ) -> dict[str, float | str] | list[float | str]:
     """Parse ``--student-scores`` CLI tokens into either a feature dict or a value list.
 
     Supported formats:
-      - Named pairs: ``math_score=85 reading_score=78 writing_score=82 science_score=90``
-      - Named pairs with categorical columns:
-        ``test_preparation_course=1 math_score=85 ...`` or ``prep=completed math_score=85 ...``
-      - Comma-separated named pairs: ``math_score=85,reading_score=78,...``
-      - Positional values (in input feature order): ``85 78 82 90`` or ``85,78,82,90``
+      - Named pairs: ``gender=male part_time_job=False math_score=85 ...``
+      - Comma-separated named pairs: ``gender=male,part_time_job=False,math_score=85,...``
+      - Positional values (in input feature order): ``male False 3 False 20 85 ...``
     """
     items: list[str] = []
     for token in tokens:
@@ -55,17 +54,20 @@ def parse_student_scores(
                 raise ValueError(f"Empty feature name in --student-scores entry: {item!r}")
             if key in parsed:
                 raise ValueError(f"Duplicate feature name in --student-scores: {key!r}")
+            if not raw_val:
+                raise ValueError(f"Empty value for {key!r} in --student-scores.")
             if key in cat_set:
-                if not raw_val:
-                    raise ValueError(f"Empty categorical value for {key!r} in --student-scores.")
                 parsed[key] = raw_val
             else:
                 try:
                     parsed[key] = float(raw_val)
                 except ValueError as exc:
-                    raise ValueError(
-                        f"Invalid numeric value for {key!r} in --student-scores: {raw_val!r}"
-                    ) from exc
+                    if allow_strings:
+                        parsed[key] = raw_val
+                    else:
+                        raise ValueError(
+                            f"Invalid numeric value for {key!r} in --student-scores: {raw_val!r}"
+                        ) from exc
         return parsed
 
     values: list[float | str] = []
@@ -73,7 +75,7 @@ def parse_student_scores(
         try:
             values.append(float(item))
         except ValueError as exc:
-            if cat_set:
+            if cat_set or allow_strings:
                 values.append(item)
             else:
                 raise ValueError(
@@ -113,17 +115,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--drop-columns",
         nargs="*",
-        default=["test_preparation_course"],
-        help="Column name(s) to drop before optimization (pass empty to drop none).",
+        default=list(DEFAULT_DROP_COLUMNS),
+        help=(
+            "Column name(s) to drop before optimization "
+            f"(default: {' '.join(DEFAULT_DROP_COLUMNS)}; pass empty to drop none)."
+        ),
     )
     parser.add_argument(
         "--categorical-columns",
         nargs="*",
         default=[],
         help=(
-            "Optional categorical column name(s) to one-hot encode and include in "
-            "optimization (takes precedence over --drop-columns; e.g. "
-            "--categorical-columns test_preparation_course)."
+            "Additional categorical column name(s) to one-hot encode into numeric values "
+            "(boolean and non-numeric string columns are auto-detected and encoded "
+            "automatically; columns specified here also override --drop-columns)."
         ),
     )
     parser.add_argument(
@@ -167,6 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parsed_student_scores = parse_student_scores(
                 args.student_scores,
                 categorical_columns=args.categorical_columns,
+                allow_strings=True,
             )
         except ValueError as exc:
             parser.error(str(exc))

@@ -13,4 +13,9 @@ wheels/
 .DS_Store
 
 # Generated outputs
-output/
+/output
+
+# IDE
+.vscode/
+
+
