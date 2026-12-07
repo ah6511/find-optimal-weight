@@ -22,7 +22,7 @@ from find_optimal_weight import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STUDENT_SCORES_CSV = REPO_ROOT / "csv" / "student_scores.csv"
+STUDENT_SCORES_CSV = REPO_ROOT / "input" / "student_scores.csv"
 
 
 class TestOptimizerHelpers(unittest.TestCase):

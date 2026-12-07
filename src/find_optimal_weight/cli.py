@@ -11,7 +11,7 @@ from find_optimal_weight.optimizer import OptimalWeightFinder
 def _default_project_root() -> Path:
     """Resolve the repository root when running from source, else fall back to CWD."""
     candidate = Path(__file__).resolve().parents[2]
-    if (candidate / "csv" / "student_scores.csv").exists():
+    if (candidate / "input" / "student_scores.csv").exists():
         return candidate
     return Path.cwd()
 
@@ -79,19 +79,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input",
         type=Path,
-        default=root / "csv" / "student_scores.csv",
+        default=root / "input" / "student_scores.csv",
         help="Path to the input CSV file.",
     )
     parser.add_argument(
         "--output-csv",
         type=Path,
-        default=root / "csv" / "student_scores_with_optimized_data.csv",
+        default=root / "output" / "student_scores_with_optimized_data.csv",
         help="Path to save the cleaned dataset with optimized_scores.",
     )
     parser.add_argument(
         "--output-chart",
         type=Path,
-        default=root / "chart" / "std_dev.png",
+        default=root / "output" / "std_dev.png",
         help="Path to save the distribution histogram and normal fit chart.",
     )
     parser.add_argument(
