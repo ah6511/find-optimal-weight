@@ -13,5 +13,4 @@ wheels/
 .DS_Store
 
 # Generated outputs
-chart/
-csv/student_scores_with_optimized_data.csv
+output/

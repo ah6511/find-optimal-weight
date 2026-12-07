@@ -29,9 +29,9 @@ Determines non-negative feature weights (summing to 1, each above a configurable
 
 ### 5. Output, Student Scoring & Optional Plotting
 
-* Saves the cleaned dataset with the `optimized_scores` column to `csv/student_scores_with_optimized_data.csv`.
+* Saves the cleaned dataset with the `optimized_scores` column to `output/student_scores_with_optimized_data.csv`.
 * Optionally evaluates a single student's scores (`--student-scores` or `result.score_student(...)`), outputting their `optimized_score`, z-score, and percentile standing.
-* Optionally saves a histogram overlaid with the fitted normal PDF to `chart/std_dev.png` (disable with `--no-plot`). When student scores are provided, the chart highlights where the student stands with a dashed reference line, marker on the fitted curve, and callout box.
+* Optionally saves a histogram overlaid with the fitted normal PDF to `output/std_dev.png` (disable with `--no-plot`). When student scores are provided, the chart highlights where the student stands with a dashed reference line, marker on the fitted curve, and callout box.
 
 ## Usage
 
@@ -71,7 +71,7 @@ student = result.score_student({
     "science_score": 90,
 })
 print("optimized_score:", student.optimized_score)
-finder.plot_distribution(result, "chart/std_dev.png", student=student)
+finder.plot_distribution(result, "output/std_dev.png", student=student)
 ```
 
 ### CLI Options
@@ -79,7 +79,7 @@ finder.plot_distribution(result, "chart/std_dev.png", student=student)
 ```bash
 uv run find-optimal-weight \
   --input csv/student_scores.csv \
-  --output-csv csv/student_scores_with_optimized_data.csv \
+  --output-csv output/student_scores_with_optimized_data.csv \
   --output-chart chart/std_dev.png \
   --drop-columns test_preparation_course \
   --min-weight 0.05 \
