@@ -6,9 +6,9 @@ Determines non-negative feature weights (summing to 1, each above a configurable
 
 ### 1. Data Preprocessing
 
-* **Excluded columns**: Drops `test_preparation_course` by default (a binary `0`/`1` indicator excluded from the continuous score weighted sum; configurable via `--drop-columns`).
-* **Numeric sanitization**: Cleans stray whitespace and literal escape sequences (e.g., `\t41` in `math_score`) and coerces all remaining feature columns to `float64` **before** missing-value handling.
-* **Missing values**: Drops rows containing any missing or unparseable values across the selected feature columns (`dropna`).
+* **Excluded & categorical columns**: Drops `test_preparation_course` by default (configurable via `--drop-columns`). To conditionally include categorical features (such as `test_preparation_course`, binary `0`/`1`, or string/multi-class categories), pass `--categorical-columns` (or `categorical_columns=(...)` in Python). Columns listed in `--categorical-columns` override `--drop-columns`, are normalized into canonical category labels, and are one-hot encoded with `OneHotEncoder(drop="first")` to avoid collinearity.
+* **Numeric sanitization**: Cleans stray whitespace and literal escape sequences (e.g., `\t41` in `math_score`) and coerces all numeric feature columns to `float64` **before** missing-value handling.
+* **Missing values**: Drops rows containing any missing or unparseable values across all selected numeric and categorical columns (`dropna`).
 
 ### 2. Feature Scaling
 
@@ -29,7 +29,7 @@ Determines non-negative feature weights (summing to 1, each above a configurable
 
 ### 5. Output, Student Scoring & Optional Plotting
 
-* Saves the cleaned dataset with the `optimized_scores` column to `output/student_scores_with_optimized_data.csv`.
+* Saves the cleaned dataset with `optimized_scores` and empirical `percentile` (`0–100`) columns to `output/student_scores_with_optimized_data.csv`.
 * Optionally evaluates a single student's scores (`--student-scores` or `result.score_student(...)`), outputting their `optimized_score`, z-score, and percentile standing.
 * Optionally saves a histogram overlaid with the fitted normal PDF to `output/std_dev.png` (disable with `--no-plot`). When student scores are provided, the chart highlights where the student stands with a dashed reference line, marker on the fitted curve, and callout box.
 
@@ -74,14 +74,51 @@ print("optimized_score:", student.optimized_score)
 finder.plot_distribution(result, "output/std_dev.png", student=student)
 ```
 
+### Conditionally Include Categorical Features
+
+Pass `--categorical-columns` to one-hot encode and include categorical columns (such as `test_preparation_course`) in the weighted optimization and student evaluation:
+
+```bash
+# Include test_preparation_course as an encoded weighted feature
+uv run find-optimal-weight --categorical-columns test_preparation_course
+
+# Include test_preparation_course and evaluate a student
+uv run find-optimal-weight \
+  --categorical-columns test_preparation_course \
+  --student-scores test_preparation_course=1 math_score=85 reading_score=78 writing_score=82 science_score=90
+```
+
+Or programmatically in Python:
+
+```python
+from find_optimal_weight import OptimalWeightFinder
+
+finder = OptimalWeightFinder(
+    categorical_columns=("test_preparation_course",),
+    min_weight=0.05,
+)
+result = finder.fit_csv("input/student_scores.csv")
+
+student = result.score_student({
+    "test_preparation_course": 1,
+    "math_score": 85,
+    "reading_score": 78,
+    "writing_score": 82,
+    "science_score": 90,
+})
+print("optimized_score:", student.optimized_score)
+finder.plot_distribution(result, "output/std_dev.png", student=student)
+```
+
 ### CLI Options
 
 ```bash
 uv run find-optimal-weight \
-  --input csv/student_scores.csv \
+  --input input/student_scores.csv \
   --output-csv output/student_scores_with_optimized_data.csv \
-  --output-chart chart/std_dev.png \
+  --output-chart output/std_dev.png \
   --drop-columns test_preparation_course \
+  --categorical-columns \
   --min-weight 0.05 \
   --seed 42 \
   --student-scores math_score=85 reading_score=78 writing_score=82 science_score=90
