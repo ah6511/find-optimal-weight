@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import unittest
 import warnings
 from contextlib import redirect_stdout
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.stats import kstest, norm
@@ -340,6 +342,14 @@ class TestOptimalWeightFinder(unittest.TestCase):
                 self.assertTrue(out_png.exists())
                 self.assertGreater(out_png.stat().st_size, 0)
 
+        # create_distribution_figure returns (Figure, Axes) for inline notebook rendering.
+        fig, ax = finder.create_distribution_figure(result, student=mean_eval)
+        try:
+            self.assertIn("Normal Fit:", ax.get_title())
+            self.assertGreaterEqual(len(ax.lines), 2)
+        finally:
+            plt.close(fig)
+
     def test_cli_with_student_scores_outputs_optimized_score(self) -> None:
         rng = np.random.default_rng(19)
         df = pd.DataFrame(
@@ -550,6 +560,22 @@ class TestOptimalWeightFinder(unittest.TestCase):
         self.assertAlmostEqual(
             student_a.empirical_percentile, student_b.empirical_percentile, places=12
         )
+
+    def test_notebook_structure_and_inline_charts(self) -> None:
+        nb_path = REPO_ROOT / "notebooks" / "find_optimal_weight.ipynb"
+        self.assertTrue(nb_path.exists())
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+        self.assertGreaterEqual(len(code_cells), 5)
+
+        png_outputs = [
+            out
+            for cell in code_cells
+            for out in cell.get("outputs", [])
+            if "image/png" in out.get("data", {})
+        ]
+        self.assertGreaterEqual(len(png_outputs), 2)
 
 
 if __name__ == "__main__":

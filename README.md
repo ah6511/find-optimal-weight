@@ -36,13 +36,17 @@ Determines non-negative feature weights (summing to 1, each above a configurable
 
 ## Usage
 
-Run via the installed CLI entry point or directly via the root script:
+Run via the installed CLI entry point, directly via the root script, or interactively in the Jupyter notebook [notebooks/find_optimal_weight.ipynb](notebooks/find_optimal_weight.ipynb):
 
 ```bash
 uv run find-optimal-weight
 # or
 .venv/bin/python find-optimal-weight.py
 ```
+
+### Interactive Notebook
+
+Open `notebooks/find_optimal_weight.ipynb` in VS Code or Jupyter (using the `.venv` Python kernel — `ipykernel` is included in the `dev` dependency group) to run the optimization, inspect weights and percentiles, render the fitted normal curve inline, and interactively evaluate individual students.
 
 ### Evaluate a Student & Highlight on the Chart
 
