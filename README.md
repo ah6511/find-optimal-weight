@@ -62,7 +62,7 @@ Or programmatically in Python:
 from find_optimal_weight import OptimalWeightFinder
 
 finder = OptimalWeightFinder(min_weight=0.05)
-result = finder.fit_csv("csv/student_scores.csv")
+result = finder.fit_csv("input/student_scores.csv")
 
 student = result.score_student({
     "math_score": 85,
