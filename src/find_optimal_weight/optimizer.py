@@ -18,6 +18,14 @@ _ZERO_TOL = 1e-12
 _ESCAPED_WS_RE = re.compile(r"\\[trn]")
 _INT_LIKE_FLOAT_RE = re.compile(r"^[-+]?\d+\.0+$")
 
+DEFAULT_DROP_COLUMNS: tuple[str, ...] = (
+    "id",
+    "first_name",
+    "last_name",
+    "email",
+    "career_aspiration",
+)
+
 
 @dataclass(frozen=True)
 class StudentEvaluation:
@@ -106,6 +114,25 @@ def clean_categorical_series(series: pd.Series) -> pd.Series:
     """Sanitize a categorical column into canonical strings, preserving missing values as NA."""
     normalized = [normalize_categorical_value(val) for val in series]
     return pd.Series(normalized, index=series.index, dtype="string")
+
+
+def is_auto_categorical_series(series: pd.Series) -> bool:
+    """Return True if ``series`` should be auto-encoded as a categorical feature.
+
+    Detects boolean columns, pandas Categorical columns, and non-numeric string/object
+    columns that contain no numeric values (leaving dirty numeric columns such as
+    ``["\\t41", "55", "N/A"]`` to numeric sanitization).
+    """
+    if pd.api.types.is_bool_dtype(series) or isinstance(series.dtype, pd.CategoricalDtype):
+        return True
+    if pd.api.types.is_numeric_dtype(series):
+        return False
+
+    non_null = series.dropna()
+    if non_null.empty:
+        return False
+    numeric_attempt = clean_numeric_series(non_null)
+    return bool(numeric_attempt.isna().all())
 
 
 def _encode_features(
@@ -283,10 +310,29 @@ def evaluate_student(
             result.categorical_encoder.categories_,
             strict=True,
         ):
-            if cleaned_row[col] not in set(allowed):
+            allowed_list = list(allowed)
+            allowed_set = set(allowed_list)
+            current = str(cleaned_row[col])
+            if current not in allowed_set:
+                # Allow friendly boolean aliases (0/1, true/false) for boolean categories
+                # and unique case-insensitive matches for string categories.
+                if allowed_set == {"False", "True"}:
+                    lowered = current.lower()
+                    if lowered in {"true", "1"}:
+                        cleaned_row[col] = "True"
+                        continue
+                    if lowered in {"false", "0"}:
+                        cleaned_row[col] = "False"
+                        continue
+
+                ci_matches = [c for c in allowed_list if c.lower() == current.lower()]
+                if len(ci_matches) == 1:
+                    cleaned_row[col] = ci_matches[0]
+                    continue
+
                 raise ValueError(
-                    f"Unknown category {cleaned_row[col]!r} for {col!r}. "
-                    f"Expected one of: {list(allowed)}"
+                    f"Unknown category {current!r} for {col!r}. "
+                    f"Expected one of: {allowed_list}"
                 )
 
     student_df = pd.DataFrame([cleaned_row], columns=input_features)
@@ -325,16 +371,19 @@ class OptimalWeightFinder:
 
     def __init__(
         self,
-        drop_columns: Sequence[str] = ("test_preparation_course",),
+        drop_columns: Sequence[str] = DEFAULT_DROP_COLUMNS,
         categorical_columns: Sequence[str] = (),
+        auto_encode_categorical: bool = True,
         min_weight: float = 0.05,
         seed: int = 42,
-        de_popsize: int = 15,
-        de_tol: float = 1e-5,
+        de_popsize: int = 12,
+        de_tol: float = 1e-2,
+        de_atol: float = 1e-4,
     ) -> None:
         if min_weight < 0.0:
             raise ValueError(f"min_weight must be non-negative; got {min_weight}.")
         self.categorical_columns = tuple(dict.fromkeys(categorical_columns))
+        self.auto_encode_categorical = bool(auto_encode_categorical)
         cat_set = set(self.categorical_columns)
         # Explicitly requested categorical columns take precedence over default drop_columns.
         self.drop_columns = tuple(col for col in drop_columns if col not in cat_set)
@@ -342,6 +391,7 @@ class OptimalWeightFinder:
         self.seed = seed
         self.de_popsize = de_popsize
         self.de_tol = de_tol
+        self.de_atol = de_atol
 
     def preprocess(
         self,
@@ -362,6 +412,11 @@ class OptimalWeightFinder:
             raise ValueError("No feature columns remain after dropping excluded columns.")
 
         cat_set = set(self.categorical_columns)
+        if self.auto_encode_categorical:
+            for col in input_features:
+                if col not in cat_set and is_auto_categorical_series(working[col]):
+                    cat_set.add(col)
+
         categorical_features = [col for col in input_features if col in cat_set]
 
         # Clean and coerce all feature columns BEFORE dropna so malformed values
@@ -417,8 +472,10 @@ class OptimalWeightFinder:
         n_rows_input = len(df)
         cleaned, encoded_df, scaled_data, scaler, encoder = self.preprocess(df)
         input_features = cleaned.columns.tolist()
-        cat_set = set(self.categorical_columns)
-        categorical_features = [col for col in input_features if col in cat_set]
+        categorical_features = (
+            list(encoder.feature_names_in_) if encoder is not None else []
+        )
+        cat_set = set(categorical_features)
         numeric_features = [col for col in input_features if col not in cat_set]
         features = encoded_df.columns.tolist()
         n_rows_used, n_features = scaled_data.shape
@@ -450,6 +507,7 @@ class OptimalWeightFinder:
                 bounds=[(0.0, 1.0)] * n_features,
                 seed=self.seed,
                 tol=self.de_tol,
+                atol=self.de_atol,
                 popsize=self.de_popsize,
                 polish=False,
             )
@@ -462,7 +520,7 @@ class OptimalWeightFinder:
                 lambda u: objective(np.clip(u, 0.0, None)),
                 best_u,
                 method="Nelder-Mead",
-                options={"xatol": 1e-5, "fatol": 1e-6},
+                options={"xatol": 1e-4, "fatol": 1e-5},
             )
             if float(nm_res.fun) < best_ks:
                 best_u = np.clip(nm_res.x, 0.0, None)
@@ -497,7 +555,8 @@ class OptimalWeightFinder:
             * 100.0
         )
 
-        df_with_scores = cleaned.copy()
+        # Save numeric/encoded feature values so categorical columns are numeric in the output CSV.
+        df_with_scores = encoded_df.copy()
         df_with_scores["optimized_scores"] = optimized_scores
         df_with_scores["percentile"] = percentiles
 

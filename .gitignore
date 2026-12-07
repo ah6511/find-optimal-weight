@@ -14,3 +14,8 @@ wheels/
 
 # Generated outputs
 output/
+
+# IDE
+.vscode/
+
+

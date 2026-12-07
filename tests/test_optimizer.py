@@ -12,10 +12,12 @@ import pandas as pd
 from scipy.stats import kstest, norm
 
 from find_optimal_weight import (
+    DEFAULT_DROP_COLUMNS,
     OptimalWeightFinder,
     clean_categorical_series,
     clean_numeric_series,
     evaluate_student,
+    is_auto_categorical_series,
     ks_normal_statistic,
     main,
     map_to_constrained_simplex,
@@ -137,6 +139,12 @@ class TestOptimizerHelpers(unittest.TestCase):
         self.assertEqual(normalize_categorical_value("1.0"), "1")
         self.assertEqual(normalize_categorical_value(True), "True")
 
+        # Auto-detection distinguishes bool & pure strings from dirty numeric columns.
+        self.assertTrue(is_auto_categorical_series(pd.Series([True, False, True])))
+        self.assertTrue(is_auto_categorical_series(pd.Series(["male", "female", "male"])))
+        self.assertFalse(is_auto_categorical_series(pd.Series(["\\t41", "55", "N/A", "70"])))
+        self.assertFalse(is_auto_categorical_series(pd.Series([10, 20, 30])))
+
 
 class TestOptimalWeightFinder(unittest.TestCase):
     def test_preprocess_cleans_before_dropna_without_warnings(self) -> None:
@@ -215,7 +223,8 @@ class TestOptimalWeightFinder(unittest.TestCase):
         rng = np.random.default_rng(5)
         df = pd.DataFrame(
             {
-                "test_preparation_course": rng.integers(0, 2, size=200),
+                "id": np.arange(1, 201),
+                "email": [f"u{i}@example.com" for i in range(200)],
                 "f1": rng.normal(size=200),
                 "f2": rng.exponential(size=200),
             }
@@ -335,7 +344,8 @@ class TestOptimalWeightFinder(unittest.TestCase):
         rng = np.random.default_rng(19)
         df = pd.DataFrame(
             {
-                "test_preparation_course": rng.integers(0, 2, size=150),
+                "id": np.arange(1, 151),
+                "first_name": [f"First{i}" for i in range(150)],
                 "math_score": rng.normal(60.0, 15.0, size=150),
                 "reading_score": rng.normal(70.0, 12.0, size=150),
             }
@@ -467,63 +477,79 @@ class TestOptimalWeightFinder(unittest.TestCase):
             self.assertIn("optimized_score:", output)
             self.assertTrue(out_png.exists())
 
+            # Encoded categorical column is written as numeric 0/1 in the output CSV.
+            saved = pd.read_csv(out_csv)
+            self.assertTrue(all(pd.api.types.is_numeric_dtype(saved[c]) for c in saved.columns))
+
     @unittest.skipUnless(STUDENT_SCORES_CSV.exists(), "student_scores.csv not present")
     def test_student_scores_dataset(self) -> None:
-        finder = OptimalWeightFinder(
-            drop_columns=("test_preparation_course",),
-            min_weight=0.05,
-            seed=42,
-        )
+        finder = OptimalWeightFinder(min_weight=0.05, seed=42)
         result = finder.fit_csv(STUDENT_SCORES_CSV)
 
         self.assertTrue(result.success)
-        self.assertEqual(result.n_rows_input, 10000)
-        self.assertEqual(result.n_rows_used, 9911)
-        self.assertAlmostEqual(float(np.sum(result.standardized_weights)), 1.0, places=12)
-        self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
-        self.assertLess(result.optimal_ks_statistic, 0.020)
-        self.assertLess(result.optimal_ks_statistic, result.initial_ks_statistic)
+        self.assertEqual(result.n_rows_input, 2000)
+        self.assertEqual(result.n_rows_used, 2000)
+        for dropped in DEFAULT_DROP_COLUMNS:
+            self.assertNotIn(dropped, result.input_features)
+            self.assertNotIn(dropped, result.df_with_scores.columns)
 
-    @unittest.skipUnless(STUDENT_SCORES_CSV.exists(), "student_scores.csv not present")
-    def test_student_scores_dataset_with_categorical_column(self) -> None:
-        # Passing categorical_columns overrides the default drop of test_preparation_course.
-        finder = OptimalWeightFinder(
-            categorical_columns=("test_preparation_course",),
-            min_weight=0.05,
-            seed=42,
+        self.assertEqual(
+            result.categorical_features,
+            ["gender", "part_time_job", "extracurricular_activities"],
         )
-        result = finder.fit_csv(STUDENT_SCORES_CSV)
-
-        self.assertTrue(result.success)
-        self.assertEqual(result.n_rows_input, 10000)
-        self.assertEqual(result.n_rows_used, 9890)
-        self.assertEqual(result.categorical_features, ["test_preparation_course"])
         self.assertEqual(
             result.features,
             [
-                "test_preparation_course_1",
+                "gender_male",
+                "part_time_job_True",
+                "absence_days",
+                "extracurricular_activities_True",
+                "weekly_self_study_hours",
                 "math_score",
-                "reading_score",
-                "writing_score",
-                "science_score",
+                "history_score",
+                "physics_score",
+                "chemistry_score",
+                "biology_score",
+                "english_score",
+                "geography_score",
             ],
+        )
+        # All columns in df_with_scores (including converted categoricals) must be numeric.
+        self.assertTrue(
+            all(
+                pd.api.types.is_numeric_dtype(result.df_with_scores[col])
+                for col in result.df_with_scores.columns
+            )
         )
         self.assertAlmostEqual(float(np.sum(result.standardized_weights)), 1.0, places=12)
         self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
-        self.assertLess(result.optimal_ks_statistic, 0.012)
+        self.assertLess(result.optimal_ks_statistic, 0.010)
+        self.assertLess(result.optimal_ks_statistic, result.initial_ks_statistic)
 
-        # Both int (1), float (1.0), and str ("1") work for binary categorical student input.
-        s_int = result.score_student(
+        # Student evaluation works with bools, strings, case-insensitive values, and 0/1 aliases.
+        student_a = result.score_student(
             {
-                "test_preparation_course": 1,
+                "gender": "male",
+                "part_time_job": False,
+                "absence_days": 3,
+                "extracurricular_activities": True,
+                "weekly_self_study_hours": 20,
                 "math_score": 85,
-                "reading_score": 78,
-                "writing_score": 82,
-                "science_score": 90,
+                "history_score": 80,
+                "physics_score": 88,
+                "chemistry_score": 84,
+                "biology_score": 82,
+                "english_score": 79,
+                "geography_score": 86,
             }
         )
-        s_str = result.score_student(["1", 85, 78, 82, 90])
-        self.assertAlmostEqual(s_int.optimized_score, s_str.optimized_score, places=12)
+        student_b = result.score_student(
+            ["Male", "false", 3, 1, 20, 85, 80, 88, 84, 82, 79, 86]
+        )
+        self.assertAlmostEqual(student_a.optimized_score, student_b.optimized_score, places=12)
+        self.assertAlmostEqual(
+            student_a.empirical_percentile, student_b.empirical_percentile, places=12
+        )
 
 
 if __name__ == "__main__":
