@@ -1,6 +1,8 @@
 from find_optimal_weight.cli import main, parse_student_scores
 from find_optimal_weight.optimizer import (
     DEFAULT_DROP_COLUMNS,
+    DEFAULT_NEGATIVE_FEATURES,
+    DEFAULT_NEUTRAL_FEATURES,
     FindOptimalWeightsForStdDevChart,
     OptimizationResult,
     OptimalWeightFinder,
@@ -16,6 +18,8 @@ from find_optimal_weight.optimizer import (
 
 __all__ = [
     "DEFAULT_DROP_COLUMNS",
+    "DEFAULT_NEGATIVE_FEATURES",
+    "DEFAULT_NEUTRAL_FEATURES",
     "FindOptimalWeightsForStdDevChart",
     "OptimalWeightFinder",
     "OptimizationResult",

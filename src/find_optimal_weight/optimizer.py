@@ -28,6 +28,15 @@ DEFAULT_DROP_COLUMNS: tuple[str, ...] = (
     "career_aspiration",
 )
 
+# Input features where a higher value should LOWER the optimized score. Their
+# standardized columns are sign-flipped before optimization so that the
+# non-negative weight constraint applies to the flipped ("lower is better") value.
+DEFAULT_NEGATIVE_FEATURES: tuple[str, ...] = ("absence_days",)
+
+# Input features kept in the data (validated, encoded, required when scoring a
+# student) but with weight fixed at 0, so they never influence the optimized score.
+DEFAULT_NEUTRAL_FEATURES: tuple[str, ...] = ("gender",)
+
 
 @dataclass(frozen=True)
 class StudentEvaluation:
@@ -48,7 +57,17 @@ class OptimizationResult:
     input_features: list[str]
     numeric_features: list[str]
     categorical_features: list[str]
+    negative_features: list[str]
+    # Input features whose encoded columns have weight fixed at 0.
+    neutral_features: list[str]
+    # +1/-1 per encoded feature; -1 means higher values lower the optimized score.
+    feature_signs: np.ndarray
+    # Weight magnitudes on standardized features (summing to 1; each >= min_weight,
+    # except neutral features, which are exactly 0).
+    # The effective contribution of feature i is feature_signs[i] * standardized_weights[i].
     standardized_weights: np.ndarray
+    # Signed equivalent weights for the unscaled (encoded) columns, normalized so
+    # sum(abs(raw_weights)) == 1.
     raw_weights: np.ndarray
     scaler: StandardScaler
     categorical_encoder: OneHotEncoder | None
@@ -173,6 +192,22 @@ def _encode_features(
             ordered_parts.append(cleaned_df[[col]].astype(float))
 
     return pd.concat(ordered_parts, axis=1)
+
+
+def _encoded_column_owners(
+    input_features: Sequence[str],
+    categorical_features: Sequence[str],
+    encoder: OneHotEncoder | None,
+) -> list[str]:
+    """Return the originating input feature for each encoded column, in encoded order."""
+    widths: dict[str, int] = {}
+    if encoder is not None:
+        for col, categories in zip(categorical_features, encoder.categories_, strict=True):
+            widths[col] = len(categories) - 1  # drop="first"
+    owners: list[str] = []
+    for col in input_features:
+        owners.extend([col] * widths.get(col, 1))
+    return owners
 
 
 def map_to_constrained_simplex(
@@ -344,7 +379,7 @@ def evaluate_student(
         categorical_features=result.categorical_features,
         encoder=result.categorical_encoder,
     )
-    scaled_student = result.scaler.transform(encoded_student_df)[0]
+    scaled_student = result.scaler.transform(encoded_student_df)[0] * result.feature_signs
     optimized_score = float(np.dot(scaled_student, result.standardized_weights))
 
     population = result.optimized_scores
@@ -375,6 +410,8 @@ class OptimalWeightFinder:
         self,
         drop_columns: Sequence[str] = DEFAULT_DROP_COLUMNS,
         categorical_columns: Sequence[str] = (),
+        negative_features: Sequence[str] = DEFAULT_NEGATIVE_FEATURES,
+        neutral_features: Sequence[str] = DEFAULT_NEUTRAL_FEATURES,
         auto_encode_categorical: bool = True,
         min_weight: float = 0.05,
         seed: int = 42,
@@ -385,6 +422,9 @@ class OptimalWeightFinder:
         if min_weight < 0.0:
             raise ValueError(f"min_weight must be non-negative; got {min_weight}.")
         self.categorical_columns = tuple(dict.fromkeys(categorical_columns))
+        # Negative features absent from the input (or dropped) are ignored, mirroring drop_columns.
+        self.negative_features = tuple(dict.fromkeys(negative_features))
+        self.neutral_features = tuple(dict.fromkeys(neutral_features))
         self.auto_encode_categorical = bool(auto_encode_categorical)
         cat_set = set(self.categorical_columns)
         # Explicitly requested categorical columns take precedence over default drop_columns.
@@ -482,31 +522,52 @@ class OptimalWeightFinder:
         features = encoded_df.columns.tolist()
         n_rows_used, n_features = scaled_data.shape
 
-        max_min_weight = 1.0 / n_features
+        # Flip standardized columns of "higher is worse" features so that, under the
+        # non-negative weight constraint, a higher raw value always lowers the score.
+        # Neutral features stay in the data (validated, encoded, required for scoring)
+        # but have their weight fixed at 0, so they never affect the optimized score.
+        neutral_set = set(self.neutral_features)
+        neutral_features = [col for col in input_features if col in neutral_set]
+        negative_set = set(self.negative_features) - neutral_set
+        negative_features = [col for col in input_features if col in negative_set]
+        owners = _encoded_column_owners(input_features, categorical_features, encoder)
+        feature_signs = np.array(
+            [-1.0 if owner in negative_set else 1.0 for owner in owners], dtype=float
+        )
+        active_mask = np.array([owner not in neutral_set for owner in owners], dtype=bool)
+        scaled_data = scaled_data * feature_signs
+        active_data = scaled_data[:, active_mask]
+        n_active = int(active_mask.sum())
+        if n_active == 0:
+            raise ValueError(
+                "No weighted features remain: every feature is marked neutral."
+            )
+
+        max_min_weight = 1.0 / n_active
         if self.min_weight > max_min_weight + _ZERO_TOL:
             raise ValueError(
-                f"min_weight={self.min_weight} is infeasible for {n_features} features "
+                f"min_weight={self.min_weight} is infeasible for {n_active} weighted features "
                 f"(maximum allowed is {max_min_weight:.6f})."
             )
 
         ecdf_hi = np.arange(1, n_rows_used + 1, dtype=float) / n_rows_used
         ecdf_lo = np.arange(0, n_rows_used, dtype=float) / n_rows_used
 
-        equal_weights = np.full(n_features, 1.0 / n_features, dtype=float)
-        initial_ks = ks_normal_statistic(scaled_data @ equal_weights, ecdf_hi, ecdf_lo)
+        equal_active = np.full(n_active, 1.0 / n_active, dtype=float)
+        initial_ks = ks_normal_statistic(active_data @ equal_active, ecdf_hi, ecdf_lo)
 
-        if n_features == 1 or np.isclose(self.min_weight, max_min_weight, atol=_ZERO_TOL):
-            best_weights = equal_weights
+        if n_active == 1 or np.isclose(self.min_weight, max_min_weight, atol=_ZERO_TOL):
+            best_active = equal_active
             success = True
             message = "Trivial feasible set (weights uniquely determined by min_weight)."
         else:
             def objective(raw_params: np.ndarray) -> float:
                 weights = map_to_constrained_simplex(raw_params, self.min_weight)
-                return ks_normal_statistic(scaled_data @ weights, ecdf_hi, ecdf_lo)
+                return ks_normal_statistic(active_data @ weights, ecdf_hi, ecdf_lo)
 
             de_res = differential_evolution(
                 objective,
-                bounds=[(0.0, 1.0)] * n_features,
+                bounds=[(0.0, 1.0)] * n_active,
                 seed=self.seed,
                 tol=self.de_tol,
                 atol=self.de_atol,
@@ -530,12 +591,15 @@ class OptimalWeightFinder:
 
             candidate_weights = map_to_constrained_simplex(best_u, self.min_weight)
             if best_ks <= initial_ks:
-                best_weights = candidate_weights
+                best_active = candidate_weights
             else:
-                best_weights = equal_weights
+                best_active = equal_active
 
             success = bool(de_res.success)
             message = str(de_res.message)
+
+        best_weights = np.zeros(n_features, dtype=float)
+        best_weights[active_mask] = best_active
 
         optimized_scores = scaled_data @ best_weights
         mean_score = float(np.mean(optimized_scores))
@@ -545,11 +609,11 @@ class OptimalWeightFinder:
         ks_res = kstest(optimized_scores, norm.cdf, args=(mean_score, std_score))
         optimal_ks = float(ks_res.statistic)
 
-        # Equivalent positive weights for the unscaled (encoded) feature columns:
-        # sum_i w_i * (X_i - mu_i) / sigma_i is a positive affine transform of
-        # sum_i (w_i / sigma_i) * X_i, so it yields the exact same KS statistic.
-        unnormalized_raw = best_weights / scaler.scale_
-        raw_weights = unnormalized_raw / float(np.sum(unnormalized_raw))
+        # Equivalent signed weights for the unscaled (encoded) feature columns:
+        # sum_i s_i * w_i * (X_i - mu_i) / sigma_i is a positive affine transform of
+        # sum_i (s_i * w_i / sigma_i) * X_i, so it yields the exact same KS statistic.
+        unnormalized_raw = feature_signs * best_weights / scaler.scale_
+        raw_weights = unnormalized_raw / float(np.sum(np.abs(unnormalized_raw)))
 
         percentiles = (
             np.searchsorted(np.sort(optimized_scores), optimized_scores, side="right")
@@ -567,6 +631,9 @@ class OptimalWeightFinder:
             input_features=input_features,
             numeric_features=numeric_features,
             categorical_features=categorical_features,
+            negative_features=negative_features,
+            neutral_features=neutral_features,
+            feature_signs=feature_signs,
             standardized_weights=best_weights,
             raw_weights=raw_weights,
             scaler=scaler,

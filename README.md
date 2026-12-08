@@ -2,6 +2,10 @@
 
 Determines non-negative feature weights (summing to 1, each above a configurable minimum weight floor) so that the weighted sum of student features approximates a normal distribution as closely as possible.
 
+## Dataset
+
+The student scores dataset (`input/student_scores.csv`) is sourced from Kaggle: [Student Scores](https://www.kaggle.com/datasets/markmedhat/student-scores).
+
 ## Pipeline Overview
 
 ![Optimizer Pipeline Flowchart](docs/optimizer_flowchart.png)
@@ -11,6 +15,8 @@ Determines non-negative feature weights (summing to 1, each above a configurable
 ### 1. Data Preprocessing
 
 * **Excluded columns**: Drops `id`, `first_name`, `last_name`, `email`, and `career_aspiration` by default (configurable via `--drop-columns`).
+* **Negatively weighted features**: Features where a higher value should *lower* the score (default: `absence_days`, configurable via `--negative-features`) have their standardized column sign-flipped before optimization, so the non-negative weight constraint applies to the flipped value. Their reported weights are negative.
+* **Neutral features**: Features kept in the data but given a fixed weight of `0` so they never affect the score (default: `gender`, configurable via `--neutral-features`). They are still validated, encoded, written to the output CSV, and required when scoring a student, but students who differ only in a neutral feature receive identical scores. Neutral columns are excluded from the `min_weight` constraint.
 * **Categorical-to-numeric conversion**: Automatically detects boolean (`part_time_job`, `extracurricular_activities`) and non-numeric string categorical columns (`gender`) and converts them to numeric `0`/`1` indicator columns via `OneHotEncoder(drop="first")` (e.g., `gender_male`, `part_time_job_True`, `extracurricular_activities_True`). Additional numeric-coded categorical columns can also be explicitly encoded with `--categorical-columns` (which overrides `--drop-columns` for those columns).
 * **Numeric sanitization**: Cleans stray whitespace and literal escape sequences (e.g., `\t41`) and coerces all numeric feature columns to `float64` **before** missing-value handling.
 * **Missing values**: Drops rows containing any missing or unparseable values across all retained columns (`dropna`).
@@ -18,7 +24,7 @@ Determines non-negative feature weights (summing to 1, each above a configurable
 ### 2. Feature Scaling
 
 * Standardizes all numeric and encoded feature columns using `StandardScaler` so features are optimized on a common scale.
-* Reports both **standardized weights** (applied to `StandardScaler`-transformed columns, satisfying $w_i \ge w_{\min}$ and $\sum w_i = 1$) and **equivalent raw-scale weights** ($w_i^{\text{raw}} \propto w_i / \sigma_i$, normalized to sum to 1), which yield the exact same distribution shape and KS statistic when applied directly to the numeric/encoded columns in the output CSV.
+* Reports both **standardized weights** (applied to `StandardScaler`-transformed columns, satisfying $w_i \ge w_{\min}$ and $\sum w_i = 1$) and **equivalent raw-scale weights** ($w_i^{\text{raw}} \propto s_i w_i / \sigma_i$ with sign $s_i = -1$ for negatively weighted features, normalized so $\sum |w_i^{\text{raw}}| = 1$), which yield the exact same distribution shape and KS statistic when applied directly to the numeric/encoded columns in the output CSV.
 
 ### 3. Objective Function
 
@@ -104,6 +110,8 @@ uv run find-optimal-weight \
   --output-csv output/student_scores_with_optimized_data.csv \
   --output-chart output/std_dev.png \
   --drop-columns id first_name last_name email career_aspiration \
+  --negative-features absence_days \
+  --neutral-features gender \
   --categorical-columns \
   --min-weight 0.05 \
   --seed 42
