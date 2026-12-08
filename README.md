@@ -2,6 +2,10 @@
 
 Determines non-negative feature weights (summing to 1, each above a configurable minimum weight floor) so that the weighted sum of student features approximates a normal distribution as closely as possible.
 
+## Pipeline Overview
+
+![Optimizer Pipeline Flowchart](docs/optimizer_flowchart.png)
+
 ## Approach
 
 ### 1. Data Preprocessing
