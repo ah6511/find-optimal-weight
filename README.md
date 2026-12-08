@@ -2,6 +2,10 @@
 
 Determines non-negative feature weights (summing to 1, each above a configurable minimum weight floor) so that the weighted sum of student features approximates a normal distribution as closely as possible.
 
+## Dataset
+
+The student scores dataset (`input/student_scores.csv`) is sourced from Kaggle: [Student Scores](https://www.kaggle.com/datasets/markmedhat/student-scores).
+
 ## Pipeline Overview
 
 ![Optimizer Pipeline Flowchart](docs/optimizer_flowchart.png)
