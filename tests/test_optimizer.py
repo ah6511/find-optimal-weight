@@ -198,6 +198,8 @@ class TestOptimalWeightFinder(unittest.TestCase):
         self.assertAlmostEqual(float(np.sum(result.standardized_weights)), 1.0, places=12)
         self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
         self.assertAlmostEqual(float(np.sum(result.raw_weights)), 1.0, places=12)
+        np.testing.assert_array_equal(result.feature_signs, np.ones(4))
+        self.assertEqual(result.negative_features, [])
 
         # Raw-scale weighted sum must have identical KS normality statistic.
         raw_weighted_sum = df[result.features].to_numpy(dtype=float) @ result.raw_weights
@@ -491,6 +493,84 @@ class TestOptimalWeightFinder(unittest.TestCase):
             saved = pd.read_csv(out_csv)
             self.assertTrue(all(pd.api.types.is_numeric_dtype(saved[c]) for c in saved.columns))
 
+    def test_negative_features_lower_score_and_preserve_raw_equivalence(self) -> None:
+        rng = np.random.default_rng(41)
+        n = 600
+        ability = rng.normal(size=n)
+        df = pd.DataFrame(
+            {
+                "gender": rng.choice(["female", "male"], size=n),
+                "absence_days": np.clip(5.0 - 2.0 * ability + rng.normal(size=n), 0, None),
+                "math_score": 70.0 + 10.0 * ability + rng.normal(scale=5.0, size=n),
+                "reading_score": 72.0 + 8.0 * ability + rng.normal(scale=5.0, size=n),
+            }
+        )
+        result = OptimalWeightFinder(
+            drop_columns=(), neutral_features=(), min_weight=0.05, de_popsize=8
+        ).fit(df)
+
+        # Default negative feature applies; gender is retained (not dropped by default).
+        self.assertEqual(result.negative_features, ["absence_days"])
+        self.assertIn("gender", result.input_features)
+        idx = result.features.index("absence_days")
+        self.assertEqual(result.feature_signs[idx], -1.0)
+        self.assertEqual(int(np.sum(result.feature_signs < 0)), 1)
+        self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
+        self.assertAlmostEqual(float(np.sum(result.standardized_weights)), 1.0, places=12)
+        self.assertLess(result.raw_weights[idx], 0.0)
+        self.assertAlmostEqual(float(np.sum(np.abs(result.raw_weights))), 1.0, places=12)
+
+        # Signed raw-scale weighted sum reproduces the optimized scores' KS statistic.
+        encoded = result.df_with_scores[result.features].to_numpy(dtype=float)
+        raw_ks = ks_normal_statistic(encoded @ result.raw_weights)
+        self.assertAlmostEqual(raw_ks, result.optimal_ks_statistic, places=12)
+
+        # More absences strictly lowers the optimized score, all else equal.
+        student = {"gender": "male", "absence_days": 0, "math_score": 80, "reading_score": 80}
+        low_abs = result.score_student(student)
+        high_abs = result.score_student({**student, "absence_days": 20})
+        self.assertLess(high_abs.optimized_score, low_abs.optimized_score)
+        self.assertLessEqual(high_abs.empirical_percentile, low_abs.empirical_percentile)
+
+        # Scoring an existing row still matches its optimized_scores entry exactly.
+        row0 = result.score_student(df.iloc[0].to_dict())
+        self.assertAlmostEqual(
+            row0.optimized_score, float(result.df_with_scores["optimized_scores"].iloc[0]), places=12
+        )
+
+        # Disabling negative features restores all-positive signs.
+        no_neg = OptimalWeightFinder(
+            drop_columns=(), negative_features=(), min_weight=0.05, de_popsize=8
+        ).fit(df)
+        self.assertEqual(no_neg.negative_features, [])
+        self.assertTrue(np.all(no_neg.feature_signs == 1.0))
+
+    def test_cli_negative_features_flag(self) -> None:
+        rng = np.random.default_rng(43)
+        df = pd.DataFrame(
+            {
+                "absence_days": rng.poisson(4, size=150).astype(float),
+                "math_score": rng.normal(60.0, 15.0, size=150),
+                "reading_score": rng.normal(70.0, 12.0, size=150),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_csv = tmp_path / "in.csv"
+            df.to_csv(in_csv, index=False)
+            common = ["--input", str(in_csv), "--output-csv", str(tmp_path / "o.csv"), "--no-plot"]
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(main(common), 0)
+            self.assertIn("Negatively weighted features (higher value lowers score): absence_days", buf.getvalue())
+            self.assertRegex(buf.getvalue(), r"absence_days\s+standardized = -")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(main([*common, "--negative-features"]), 0)
+            self.assertNotIn("Negatively weighted features", buf.getvalue())
+
     @unittest.skipUnless(STUDENT_SCORES_CSV.exists(), "student_scores.csv not present")
     def test_student_scores_dataset(self) -> None:
         finder = OptimalWeightFinder(min_weight=0.05, seed=42)
@@ -532,9 +612,21 @@ class TestOptimalWeightFinder(unittest.TestCase):
             )
         )
         self.assertAlmostEqual(float(np.sum(result.standardized_weights)), 1.0, places=12)
-        self.assertTrue(np.all(result.standardized_weights >= 0.05 - 1e-12))
+        # gender is neutral by default: weight exactly 0; all other weights >= min_weight.
+        self.assertEqual(result.neutral_features, ["gender"])
+        g_idx = result.features.index("gender_male")
+        self.assertEqual(result.standardized_weights[g_idx], 0.0)
+        self.assertEqual(result.raw_weights[g_idx], 0.0)
+        others = np.delete(result.standardized_weights, g_idx)
+        self.assertTrue(np.all(others >= 0.05 - 1e-12))
         self.assertLess(result.optimal_ks_statistic, 0.010)
         self.assertLess(result.optimal_ks_statistic, result.initial_ks_statistic)
+
+        # absence_days is negatively weighted by default: more absences lower the score.
+        self.assertEqual(result.negative_features, ["absence_days"])
+        abs_idx = result.features.index("absence_days")
+        self.assertEqual(result.feature_signs[abs_idx], -1.0)
+        self.assertLess(result.raw_weights[abs_idx], 0.0)
 
         # Student evaluation works with bools, strings, case-insensitive values, and 0/1 aliases.
         student_a = result.score_student(
@@ -560,6 +652,56 @@ class TestOptimalWeightFinder(unittest.TestCase):
         self.assertAlmostEqual(
             student_a.empirical_percentile, student_b.empirical_percentile, places=12
         )
+        student_absent = result.score_student(
+            ["male", False, 30, True, 20, 85, 80, 88, 84, 82, 79, 86]
+        )
+        self.assertLess(student_absent.optimized_score, student_a.optimized_score)
+        # Same student, different gender: identical score and percentile.
+        student_female = result.score_student(
+            ["female", False, 3, True, 20, 85, 80, 88, 84, 82, 79, 86]
+        )
+        self.assertEqual(student_female.optimized_score, student_a.optimized_score)
+        self.assertEqual(student_female.empirical_percentile, student_a.empirical_percentile)
+
+    def test_neutral_features_have_zero_weight_and_no_effect(self) -> None:
+        rng = np.random.default_rng(47)
+        n = 400
+        df = pd.DataFrame(
+            {
+                "gender": rng.choice(["female", "male"], size=n),
+                "tier": rng.choice(["low", "mid", "high"], size=n),
+                "a": rng.normal(size=n),
+                "b": rng.exponential(size=n),
+            }
+        )
+        # min_weight=0.5 is feasible only because neutral columns are excluded from the constraint.
+        result = OptimalWeightFinder(
+            drop_columns=(), neutral_features=("gender", "tier"), min_weight=0.5
+        ).fit(df)
+        self.assertEqual(result.neutral_features, ["gender", "tier"])
+        self.assertIn("gender", result.input_features)  # still required for scoring
+        weights = dict(zip(result.features, result.standardized_weights, strict=True))
+        for col in ("gender_male", "tier_low", "tier_mid"):
+            self.assertEqual(weights[col], 0.0)
+        np.testing.assert_allclose([weights["a"], weights["b"]], [0.5, 0.5], atol=1e-12)
+
+        base = {"gender": "male", "tier": "low", "a": 0.3, "b": 1.2}
+        s1 = result.score_student(base)
+        s2 = result.score_student({**base, "gender": "female", "tier": "high"})
+        self.assertEqual(s1.optimized_score, s2.optimized_score)
+        with self.assertRaises(ValueError):
+            result.score_student({"tier": "low", "a": 0.3, "b": 1.2})  # gender still required
+
+        # A neutral feature also listed as negative stays neutral.
+        both = OptimalWeightFinder(
+            drop_columns=(), neutral_features=("a",), negative_features=("a",), min_weight=0.05,
+            de_popsize=6,
+        ).fit(df[["a", "b", "gender"]])
+        self.assertEqual(both.negative_features, [])
+        self.assertEqual(both.standardized_weights[both.features.index("a")], 0.0)
+
+        with self.assertRaises(ValueError):
+            OptimalWeightFinder(drop_columns=(), neutral_features=("a", "b", "gender", "tier")).fit(df)
 
     def test_notebook_structure_and_inline_charts(self) -> None:
         nb_path = REPO_ROOT / "notebooks" / "find_optimal_weight.ipynb"

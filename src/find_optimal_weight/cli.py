@@ -5,7 +5,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from find_optimal_weight.optimizer import DEFAULT_DROP_COLUMNS, OptimalWeightFinder
+from find_optimal_weight.optimizer import (
+    DEFAULT_DROP_COLUMNS,
+    DEFAULT_NEGATIVE_FEATURES,
+    DEFAULT_NEUTRAL_FEATURES,
+    OptimalWeightFinder,
+)
 
 
 def _default_project_root() -> Path:
@@ -132,6 +137,26 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--negative-features",
+        nargs="*",
+        default=list(DEFAULT_NEGATIVE_FEATURES),
+        help=(
+            "Input feature(s) where a higher value should lower the optimized score "
+            f"(default: {' '.join(DEFAULT_NEGATIVE_FEATURES)}; pass empty for none). "
+            "Features not present in the input are ignored."
+        ),
+    )
+    parser.add_argument(
+        "--neutral-features",
+        nargs="*",
+        default=list(DEFAULT_NEUTRAL_FEATURES),
+        help=(
+            "Input feature(s) kept in the data but given a fixed weight of 0, so they "
+            f"never affect the score (default: {' '.join(DEFAULT_NEUTRAL_FEATURES)}; "
+            "pass empty for none). Features not present in the input are ignored."
+        ),
+    )
+    parser.add_argument(
         "--min-weight",
         type=float,
         default=0.05,
@@ -180,6 +205,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     finder = OptimalWeightFinder(
         drop_columns=args.drop_columns,
         categorical_columns=args.categorical_columns,
+        negative_features=args.negative_features,
+        neutral_features=args.neutral_features,
         min_weight=args.min_weight,
         seed=args.seed,
     )
@@ -212,6 +239,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if result.categorical_features:
         print(f"Encoded categorical columns: {', '.join(result.categorical_features)}")
+    if result.neutral_features:
+        print(
+            "Neutral features (weight fixed at 0): "
+            f"{', '.join(result.neutral_features)}"
+        )
+    if result.negative_features:
+        print(
+            "Negatively weighted features (higher value lowers score): "
+            f"{', '.join(result.negative_features)}"
+        )
     print(
         f"KS statistic: {result.initial_ks_statistic:.6f} (equal weights) -> "
         f"{result.optimal_ks_statistic:.6f} (optimized)"
@@ -221,14 +258,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"excess kurtosis = {result.excess_kurtosis:.4f}"
     )
     print(
-        f"\nOptimal Weights (standardized features, min_weight >= {args.min_weight:.4f}):"
+        f"\nOptimal Weights (standardized features, |weight| >= {args.min_weight:.4f} unless neutral):"
     )
     name_width = max((len(f) for f in result.features), default=18)
-    for feature, w_std, w_raw in zip(
-        result.features, result.standardized_weights, result.raw_weights, strict=True
+    for feature, sign, w_std, w_raw in zip(
+        result.features,
+        result.feature_signs,
+        result.standardized_weights,
+        result.raw_weights,
+        strict=True,
     ):
         print(
-            f"  {feature:{name_width}s}  standardized = {w_std:.6f}  |  raw-scale equiv = {w_raw:.6f}"
+            f"  {feature:{name_width}s}  standardized = {sign * w_std:+.6f}  |  "
+            f"raw-scale equiv = {w_raw:+.6f}"
         )
 
     if student_eval is not None:
