@@ -1,12 +1,22 @@
-from find_optimal_weight.cli import main, parse_student_scores
+from find_optimal_weight.cli import (
+    main,
+    parse_feature_weights,
+    parse_ordinal_categories,
+    parse_student_scores,
+)
 from find_optimal_weight.optimizer import (
     DEFAULT_DROP_COLUMNS,
     DEFAULT_NEGATIVE_FEATURES,
     DEFAULT_NEUTRAL_FEATURES,
+    VALID_NORMALIZERS,
+    VALID_WEIGHT_STRATEGIES,
     FindOptimalWeightsForStdDevChart,
+    NormalizerKind,
     OptimizationResult,
     OptimalWeightFinder,
+    ScoreNormalizer,
     StudentEvaluation,
+    WeightStrategy,
     clean_categorical_series,
     clean_numeric_series,
     evaluate_student,
@@ -14,16 +24,22 @@ from find_optimal_weight.optimizer import (
     ks_normal_statistic,
     map_to_constrained_simplex,
     normalize_categorical_value,
+    project_to_constrained_simplex,
 )
 
 __all__ = [
     "DEFAULT_DROP_COLUMNS",
     "DEFAULT_NEGATIVE_FEATURES",
     "DEFAULT_NEUTRAL_FEATURES",
+    "VALID_NORMALIZERS",
+    "VALID_WEIGHT_STRATEGIES",
     "FindOptimalWeightsForStdDevChart",
+    "NormalizerKind",
     "OptimalWeightFinder",
     "OptimizationResult",
+    "ScoreNormalizer",
     "StudentEvaluation",
+    "WeightStrategy",
     "clean_categorical_series",
     "clean_numeric_series",
     "evaluate_student",
@@ -31,6 +47,9 @@ __all__ = [
     "ks_normal_statistic",
     "map_to_constrained_simplex",
     "normalize_categorical_value",
+    "parse_feature_weights",
+    "parse_ordinal_categories",
     "parse_student_scores",
+    "project_to_constrained_simplex",
     "main",
 ]
